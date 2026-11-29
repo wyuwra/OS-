@@ -175,3 +175,195 @@ Requirements（指针与状态约束）：
 3. make clean && make 的真实编译与链接结果（三个目标文件编译通过，链接因 do_* 未定义失败属预期）。
 4. 明确当前尚不能进行 QEMU / GDB 端到端测试（需等 B、C 完成并达到 M1 里程碑），仅可准备后续 GDB 观察命令与对照清单。
 ```
+
+## C 线——进程生命线（胡楚骅，2413276）
+
+本节根据本次对话中可核对的提示词整理。反复出现的要求统一放在开头：以 WSL 小组仓库的 `lab5` 分支和手册为准，保留前序署名，把本人负责位置的 `YOUR CODE` 换成 `2413276`。A 的 trap 和系统调用、B 的 `copy_mm()`、`do_execve()`、`load_icode()` 按现有接口接入。执行结果以源码和实测日志为准。
+
+### 1. 只读核对分工与沿用代码
+
+对照手册逐项核对 C 线的 10 个函数。沿 `proc_init()` 创建 `initproc` 的路径讲解 `alloc_proc()`、`kernel_thread()` 和 `do_fork()`。用 Git 历史核对前两个函数是否从 Lab4 迁入，核对阶段先不改代码或编译。比较初始骨架 `5c23c85` 和迁移提交 `5987aba` 后，确认两者均可沿用，仅更新各自的 Lab5 学号注释。分支同步到 `051e2b1` 后，再核对 B 线接入和现有回滚。
+
+### 2. 更新 `do_fork()`
+
+```text
+[PROMPT]
+在 proc.c 的 do_fork() 中补齐父子链登记，沿用已经接好的地址空间复制。
+
+[RELY]
+alloc_proc() 初始化 PCB。do_fork() 已设置 parent，并在内核栈分配后
+调用 B 的 copy_mm()。copy_thread() 已负责子进程的 a0、sp 与首次调度现场。
+set_links() 完成全局链表、亲属链和进程计数。B 已补登记失败时的 mm 回滚。
+
+[GUARANTEE]
+成功时可按 PID 和父子链找到子进程，登记及计数各执行一次。
+先完整登记再唤醒。失败时沿用原有错误码，释放已取得的资源。
+
+[SPECIFICATION]
+保留 get_pid() 和 hash_proc()，把 list_add()、nr_process++ 换成一次
+set_links()。保持临界区、两次进程数检查、copy_mm()/copy_thread()
+调用顺序、wakeup_proc() 和回滚路径。更新该处 Lab5 署名并检查 diff。
+```
+
+### 3. 实现 `do_exit()`
+
+```text
+[PROMPT]
+实现 int do_exit(int error_code)，完成当前进程退出、唤醒父进程和转挂孩子。
+
+[RELY]
+do_fork() 已建立亲属链。参考 do_execve() 的 Sv39 切换和 mm 引用处理。
+WT_CHILD 表示等待子进程，wakeup_proc() 会清除相应等待状态。
+do_wait() 负责最后回收 PCB 和内核栈。
+
+[GUARANTEE]
+idleproc 和 initproc 不能退出。退出者记录退出码并成为 PROC_ZOMBIE，
+孤儿转挂给 initproc。共享 mm 由最后一个持有者销毁。成功退出不返回。
+
+[SPECIFICATION]
+先切回 boot_pgdir_pa 并刷新 TLB，再解除 mm 引用。引用归零时调用
+exit_mmap()、put_pgdir()、mm_destroy()。在关中断区间设置退出状态、
+唤醒等待的父进程并转挂所有孩子。转挂只更新亲属关系，已有僵尸且
+initproc 在等待时也要唤醒。最后 schedule()，保留 Lab5 署名。
+```
+
+### 4. 实现 `do_wait()`
+
+```text
+[PROMPT]
+实现 int do_wait(int pid, int *code_store)，支持指定和任意子进程。
+
+[RELY]
+pid > 0 通过 find_proc() 和 parent 查指定孩子，pid == 0 沿 cptr/optr 查找。
+do_exit() 留下 PROC_ZOMBIE 和 exit_code。复用 copy_to_user()、
+unhash_proc()、remove_links()、put_kstack()、kfree()。
+
+[GUARANTEE]
+回收成功返回 0。pid < 0 或没有匹配孩子返回 -E_BAD_PROC。
+写回失败返回 -E_INVAL，并保留僵尸供下一次等待。还有活着的匹配孩子时
+睡眠，醒来重新检查。发现 PF_EXITING 时以 -E_KILLED 退出。
+
+[SPECIFICATION]
+在同一关中断区间查找并设置 PROC_SLEEPING、WT_CHILD。找到僵尸后先写
+退出码，再撤销登记和释放内核栈、PCB。对照 exit、badarg 和 waitkill
+核对退出码写回、非法指针和杀死等待者的路径。
+```
+
+### 5. 实现 `do_yield()`
+
+```text
+[PROMPT]
+实现 int do_yield(void)，请求重新调度。
+
+[RELY]
+sys_yield() 已调用 do_yield()，trap() 在返回用户态前检查 need_resched。
+
+[GUARANTEE]
+返回 0，当前进程状态保持原样，need_resched 被置位。
+
+[SPECIFICATION]
+设置 current->need_resched = 1 并返回 0，保留 Lab5 署名并检查 diff。
+```
+
+### 6. 实现 `do_kill()`
+
+```text
+[PROMPT]
+实现 int do_kill(int pid)，向目标发出退出请求并按等待状态唤醒。
+
+[RELY]
+find_proc() 查找 PID。WT_CHILD 含 WT_INTERRUPTED。do_wait() 和
+trap() 都检查 PF_EXITING，实际退出走 do_exit(-E_KILLED)。
+
+[GUARANTEE]
+首次接受请求返回 0。找不到 PID 或目标为 idleproc、initproc 时返回
+-E_INVAL。重复请求或目标已是僵尸时返回 -E_KILLED。
+
+[SPECIFICATION]
+在同一关中断临界区完成查找、检查、置 PF_EXITING、唤醒。只有
+PROC_SLEEPING 且 wait_state 含 WT_INTERRUPTED 时才调用 wakeup_proc()。
+对照 waitkill 核对等待者与自旋进程的两种退出方式，检查中断状态恢复。
+```
+
+### 7. 实现 `kernel_execve()`
+
+```text
+[PROMPT]
+实现 kernel_execve(name, binary, size)，将 user_main() 接到用户 ELF 入口。
+
+[RELY]
+do_execve() 通过 current->tf 交付 ELF 入口、用户 sp 和 SPP=0 的现场。
+A 的 forkrets() 经 __trapret 和 sret 返回 U 态。RESTORE_ALL 用帧地址
+加帧大小推算 sscratch，要求最终帧紧贴内核栈顶。
+
+[GUARANTEE]
+成功后沿用当前 PCB 和 PID，按装载好的用户现场执行。失败时恢复原 tf
+并传回错误码。成功交接结束后无需从已覆盖的 C 栈返回。
+
+[SPECIFICATION]
+先令 current->tf 指向临时帧，调用 do_execve(name, strlen(name), binary, size)。
+成功后关 S 态中断，在一次不返回的汇编交接中复制到栈顶目标帧并跳 forkrets()。
+考虑源和目标重叠，源在目标下方时从尾部复制。保留 Lab5 署名。
+```
+
+### 8. 实现 `user_main()`
+
+```text
+[PROMPT]
+在启动宏之后、init_main() 之前实现 static int user_main(void *arg)。
+
+[RELY]
+Makefile 的 build-% 定义 TEST、TESTSTART、TESTSIZE，现有宏会向
+kernel_execve() 传入程序名、ELF 地址和大小。
+
+[GUARANTEE]
+测试构建启动指定程序，默认构建启动 exit。装载失败时原样返回错误码，
+由内核线程入口交给 do_exit()。
+
+[SPECIFICATION]
+用 #ifdef TEST 选择 KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE) 和
+KERNEL_EXECVE(exit)，保留 Lab5 署名。
+```
+
+### 9. 实现初版 `init_main()`
+
+```text
+[PROMPT]
+改写 init_main()，创建 user_main、回收所有子进程并收尾。
+
+[RELY]
+kernel_thread(user_main, NULL, 0) 返回子 PID 或负错误码。
+do_wait(0, NULL) 成功回收一次返回 0，没有孩子返回 -E_BAD_PROC。
+孤儿会被转挂给 initproc，initproc 不能退出。
+
+[GUARANTEE]
+回收首个用户线程和转挂的孩子，检查进程登记和内存后，使 initproc 睡眠，
+交出 CPU 并保持存活。
+
+[SPECIFICATION]
+创建前记录 nr_free_pages() 和 kallocated()。循环 do_wait(0, NULL)，
+遇到 -E_BAD_PROC 收尾。核对无孩子、nr_process 为 2、proc_list 只剩 initproc。
+初版要求前后两项内存统计相等。通过后打印规定消息，置 PROC_SLEEPING
+并 schedule()。保留 Lab5 署名。
+```
+
+### 10. 修正内存检查并做反向验证
+
+```text
+[PROMPT]
+修正 init_main() 的空闲内存检查，计入 SLOB 中实际空闲的空间。
+
+[RELY]
+PMM 的空闲页数不包含已经交给 SLOB 的页。slobfree 是环形链表，各真实
+空闲块大小为 units * SLOB_UNIT。arena 是哨兵。kallocated() 目前固定返回 0。
+
+[GUARANTEE]
+比较 PMM 和 SLOB 合计的空闲字节。SLOB 完全空闲的保留页不会误报，
+仍被对象或物理页占用的字节会使总量下降。检查失败时报告前后值。
+
+[SPECIFICATION]
+在 kmalloc.c/h 增加只读 kmalloc_free_bytes()，关中断遍历并跳过哨兵。
+在 init_main() 统一比较 nr_free_pages() * PGSIZE + kmalloc_free_bytes()。
+临时复跑 forktest、forktree，再分别故意保留 kmalloc(64) 和 alloc_page()
+确认仍会报错。故障注入和环境适配均留在副本。
+```
