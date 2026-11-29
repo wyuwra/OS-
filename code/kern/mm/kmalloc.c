@@ -217,6 +217,25 @@ kallocated(void)
 	return slob_allocated();
 }
 
+size_t
+kmalloc_free_bytes(void)
+{
+	unsigned long flags;
+	size_t bytes = 0;
+
+	spin_lock_irqsave(&slob_lock, flags);
+	const slob_t *block = slobfree;
+	do
+	{
+		if (block != &arena)
+			bytes += (size_t)block->units * SLOB_UNIT;
+		block = block->next;
+	} while (block != slobfree);
+	spin_unlock_irqrestore(&slob_lock, flags);
+
+	return bytes;
+}
+
 static int find_order(int size)
 {
 	int order = 0;

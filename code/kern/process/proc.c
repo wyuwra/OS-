@@ -129,7 +129,7 @@ cpu_idle(void)
 
 
 //LAB4 function2 2412832
-//lab5 function2 YOUR CODE update alloc_proc：在此基础上补充 wait_state、cptr、yptr、optr 等字段的初始化
+//lab5 function2 2413276 update alloc_proc：在此基础上补充 wait_state、cptr、yptr、optr 等字段的初始化
 static struct proc_struct *
 alloc_proc(void)
 {   // 申请并初始化一个PCB，为创建线程做准备
@@ -300,7 +300,7 @@ find_proc(int pid)
     return NULL;
 }
 
-//lab5 function2 YOUR CODE update kernel_thread（以下为 lab4 版本，按 lab5 要求核对）
+//lab5 function2 2413276 update kernel_thread（以下为 lab4 版本，按 lab5 要求核对）
 int
 kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
 {
@@ -452,7 +452,7 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
     proc->context.sp = (uintptr_t)proc->tf;
 }
 
-//lab5 function3 YOUR CODE update do_fork（以下为 lab4 版本，需要加入 set_links、父子关系、copy_mm 对用户进程的处理等）
+//lab5 function3 2413276 update do_fork：准备 PCB、内核栈、地址空间和现场，在关中断临界区分配 PID、登记哈希及父子链后唤醒；失败时沿现有路径回收资源。
 int
 do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {   // 完成申请PCB和内核栈->准备地址空间与现场->分配PID->登记并唤醒线程，失败时释放已申请的资源。
@@ -504,8 +504,7 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     }
     proc->pid = get_pid();
     hash_proc(proc);
-    list_add(&proc_list, &proc->list_link);
-    nr_process++;
+    set_links(proc);
     // 登记完成后才转为 runnable；这里不直接执行线程切换。
     wakeup_proc(proc);
     int pid = proc->pid;
@@ -824,14 +823,246 @@ bad_mm:
     return ret;
 }
 
-//lab5 function2 YOUR CODE: C 线的模块二函数待补充
+//lab5 function2 2413276: C process startup and wait
+
+//lab5 function2 2413276
+// do_wait - 等待指定子进程或任意子进程退出，写回退出码后回收资源。
+int
+do_wait(int pid, int *code_store)
+{
+    if (pid < 0)
+    {
+        return -E_BAD_PROC;
+    }
+
+    for (;;)
+    {
+        bool intr_flag;
+        local_intr_save(intr_flag);
+        if (current->flags & PF_EXITING)
+        {
+            local_intr_restore(intr_flag);
+            return do_exit(-E_KILLED);
+        }
+
+        struct proc_struct *child = NULL;
+        bool has_child;
+        if (pid > 0)
+        {
+            struct proc_struct *proc = find_proc(pid);
+            has_child = proc != NULL && proc->parent == current;
+            if (has_child && proc->state == PROC_ZOMBIE)
+            {
+                child = proc;
+            }
+        }
+        else
+        {
+            has_child = current->cptr != NULL;
+            for (struct proc_struct *proc = current->cptr; proc != NULL; proc = proc->optr)
+            {
+                if (proc->state == PROC_ZOMBIE)
+                {
+                    child = proc;
+                    break;
+                }
+            }
+        }
+
+        if (child != NULL)
+        {
+            if (code_store != NULL &&
+                !copy_to_user(current->mm, code_store, &child->exit_code, sizeof(child->exit_code)))
+            {
+                local_intr_restore(intr_flag);
+                return -E_INVAL;
+            }
+            unhash_proc(child);
+            remove_links(child);
+            local_intr_restore(intr_flag);
+
+            put_kstack(child);
+            kfree(child);
+            return 0;
+        }
+        if (!has_child)
+        {
+            local_intr_restore(intr_flag);
+            return -E_BAD_PROC;
+        }
+
+        // 查找与设置等待状态使用同一段临界区，避免漏掉退出时的唤醒。
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        local_intr_restore(intr_flag);
+        schedule();
+    }
+}
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2413276: C fork linkage implemented in do_fork
 
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2413276
+// do_exit - 释放当前进程的地址空间、登记退出状态并托管孩子，保留 PCB 和内核栈供 do_wait 回收。
+int
+do_exit(int error_code)
+{
+    if (current == idleproc)
+    {
+        panic("idleproc cannot exit");
+    }
+    if (current == initproc)
+    {
+        panic("initproc cannot exit");
+    }
 
+    struct mm_struct *old_mm = current->mm;
+    bool intr_flag;
+    if (old_mm != NULL)
+    {
+        // 切离旧页表后撤销引用，最后一个持有者才回收共享地址空间。
+        local_intr_save(intr_flag);
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        current->pgdir = boot_pgdir_pa;
+        current->mm = NULL;
+        int remaining = mm_count_dec(old_mm);
+        local_intr_restore(intr_flag);
+        if (remaining == 0)
+        {
+            exit_mmap(old_mm);
+            put_pgdir(old_mm);
+            mm_destroy(old_mm);
+        }
+    }
+
+    local_intr_save(intr_flag);
+    current->exit_code = error_code;
+    current->state = PROC_ZOMBIE;
+    if (current->parent->wait_state == WT_CHILD)
+    {
+        wakeup_proc(current->parent);
+    }
+
+    // 每次摘下最新的孩子，接到 initproc 的孩子链头；不改变全局登记。
+    struct proc_struct *child;
+    while ((child = current->cptr) != NULL)
+    {
+        current->cptr = child->optr;
+        if (current->cptr != NULL)
+        {
+            current->cptr->yptr = NULL;
+        }
+        child->parent = initproc;
+        child->yptr = NULL;
+        child->optr = initproc->cptr;
+        if (child->optr != NULL)
+        {
+            child->optr->yptr = child;
+        }
+        initproc->cptr = child;
+        if (child->state == PROC_ZOMBIE && initproc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(initproc);
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    schedule();
+    panic("do_exit: zombie process returned from schedule");
+}
+
+//lab5 function4 2413276
+int
+do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
+
+//lab5 function4 2413276
+int
+do_kill(int pid)
+{
+    bool intr_flag;
+    int ret;
+    local_intr_save(intr_flag);
+
+    struct proc_struct *proc = find_proc(pid);
+    if (proc == NULL || proc == idleproc || proc == initproc)
+    {
+        ret = -E_INVAL;
+    }
+    else if ((proc->flags & PF_EXITING) || proc->state == PROC_ZOMBIE)
+    {
+        ret = -E_KILLED;
+    }
+    else
+    {
+        proc->flags |= PF_EXITING;
+        if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
+        {
+            wakeup_proc(proc);
+        }
+        ret = 0;
+    }
+
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+
+//lab5 function2 2413276
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size)
+{
+    struct trapframe *old_tf = current->tf;
+    struct trapframe tf;
+    // 装载器先写临时帧，避免覆盖仍在使用的内核调用栈。
+    current->tf = &tf;
+    int ret = do_execve(name, strlen(name), binary, size);
+    if (ret != 0)
+    {
+        current->tf = old_tf;
+        return ret;
+    }
+
+    struct trapframe *stack_tf = (struct trapframe *)(current->kstack + KSTACKSIZE) - 1;
+    clear_csr(sstatus, SSTATUS_SIE);
+    current->tf = stack_tf;
+
+    // 两个帧都按 RV64 寄存器宽度对齐。覆盖栈顶后只用寄存器，直接跳入恢复入口。
+    asm volatile(
+        "mv t0, %[src]\n\t"
+        "mv t1, %[dst]\n\t"
+        "bgeu t0, t1, 2f\n\t"
+        // 源在目标下方时从尾部复制，避免覆盖尚未读取的数据。
+        "add t2, t0, %[size]\n\t"
+        "add t1, t1, %[size]\n"
+        "1:\n\t"
+        "addi t2, t2, -8\n\t"
+        "addi t1, t1, -8\n\t"
+        "ld t3, 0(t2)\n\t"
+        "sd t3, 0(t1)\n\t"
+        "bne t2, t0, 1b\n\t"
+        "j 4f\n"
+        "2:\n\t"
+        "add t2, t0, %[size]\n"
+        "3:\n\t"
+        "ld t3, 0(t0)\n\t"
+        "sd t3, 0(t1)\n\t"
+        "addi t0, t0, 8\n\t"
+        "addi t1, t1, 8\n\t"
+        "bne t0, t2, 3b\n"
+        "4:\n\t"
+        "mv a0, %[dst]\n\t"
+        "tail forkrets"
+        :
+        : [src] "r" (&tf), [dst] "r" (stack_tf), [size] "r" (sizeof(tf))
+        : "a0", "t0", "t1", "t2", "t3", "memory");
+    __builtin_unreachable();
+}
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
     cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
@@ -854,15 +1085,61 @@ bad_mm:
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE：以下 init_main 为 lab4 版本，需改为创建 user_main 并 do_wait
-// init_main - the second kernel thread used to create user_main kernel threads
+//lab5 function2 2413276
+static int
+user_main(void *arg)
+{
+    (void)arg;
+#ifdef TEST
+    return KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    return KERNEL_EXECVE(exit);
+#endif
+}
+
+//lab5 function2 2413276
+// init_main - 启动用户程序，回收所有子进程并核对内存统计。
 static int
 init_main(void *arg)
 {
-    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
-    cprintf("To U: \"%s\".\n", (const char *)arg);
-    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
-    return 0;
+    (void)arg;
+    size_t initial_free_bytes = nr_free_pages() * PGSIZE + kmalloc_free_bytes();
+
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid < 0)
+    {
+        panic("init_main: cannot create user_main, error %d", pid);
+    }
+
+    int ret;
+    while ((ret = do_wait(0, NULL)) == 0)
+    {
+        // 继续回收子进程，包括退出时转挂给 initproc 的孤儿。
+    }
+    if (ret != -E_BAD_PROC)
+    {
+        panic("init_main: do_wait failed, error %d", ret);
+    }
+
+    assert(current == initproc);
+    assert(initproc->cptr == NULL);
+    assert(nr_process == 2);
+    assert(list_next(&proc_list) == &initproc->list_link);
+    assert(list_next(&initproc->list_link) == &proc_list);
+    cprintf("all user-mode processes have quit.\n");
+
+    size_t final_free_bytes = nr_free_pages() * PGSIZE + kmalloc_free_bytes();
+    if (final_free_bytes != initial_free_bytes)
+    {
+        panic("init_main: free memory mismatch, baseline %lu bytes, final %lu bytes",
+              (unsigned long)initial_free_bytes, (unsigned long)final_free_bytes);
+    }
+    cprintf("init check memory pass.\n");
+
+    current->wait_state = 0;
+    current->state = PROC_SLEEPING;
+    schedule();
+    panic("init_main: sleeping initproc returned from schedule");
 }
 
 void
