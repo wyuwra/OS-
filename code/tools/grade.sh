@@ -32,25 +32,10 @@ grep='grep'
 rm='rm -f'
 sed='sed'
 
-## symbol table
-sym_table='obj/kernel.sym'
-
-## gdb & gdbopts
-gdb="$(make_print GDB)"
-gdbport='1234'
-
-gdb_in="$(make_print GRADE_GDB_IN)"
-
 ## qemu & qemuopts
 qemu="$(make_print qemu)"
 
 qemu_out="$(make_print GRADE_QEMU_OUT)"
-
-if $qemu -nographic -help | grep -q '^-gdb'; then
-    qemugdb="-gdb tcp::$gdbport"
-else
-    qemugdb="-s -p $gdbport"
-fi
 
 ## default variables
 default_timeout=90
@@ -123,40 +108,10 @@ fail() {
 }
 
 run_qemu() {
-    qemuextra=
-    if [ "$brkfun" ]; then
-        qemuextra="-S $qemugdb"
-    fi
-
-    if [ -z "$timeout" ] || [ $timeout -le 0 ]; then
-        timeout=$default_timeout;
-    fi
-
     t0=$(get_time)
-    (
-        ulimit -t $timeout
-        exec $qemu -nographic $qemuopts -serial file:$qemu_out -monitor null -no-reboot $qemuextra
-    ) > $out 2> $err &
-    pid=$!
-
-    sleep 1
-
-    if [ -n "$brkfun" ]; then
-        brkaddr=`$grep " $brkfun\$" $sym_table | $sed -e's/ .*$//g'`
-        brkaddr_phys=`echo $brkaddr | sed "s/^c0/00/g"`
-        (
-            echo "target remote localhost:$gdbport"
-            echo "break *0x$brkaddr"
-            if [ "$brkaddr" != "$brkaddr_phys" ]; then
-                echo "break *0x$brkaddr_phys"
-            fi
-            echo "continue"
-        ) > $gdb_in
-
-        $gdb -batch -nx -x $gdb_in > /dev/null 2>&1
-
-        kill $pid > /dev/null 2>&1
-    fi
+    : > "$qemu_out"
+    timeout --foreground --kill-after=5s "${default_timeout}s" $qemu $qemuopts \
+        -serial "file:$qemu_out" -monitor null -no-reboot > "$out" 2> "$err"
 }
 
 build_run() {
@@ -174,6 +129,11 @@ build_run() {
     fi
 
     run_qemu
+    qemu_status=$?
+    if [ "$qemu_status" -ne 0 ]; then
+        echo "QEMU ended with status $qemu_status. See $qemu_out."
+        exit "$qemu_status"
+    fi
 
     show_time
 
@@ -314,9 +274,6 @@ swapimg=$(make_print swapimg)
 ## set default qemu-options
 qemuopts="-machine virt -nographic -bios default -device loader,file=bin/ucore.img,addr=0x80200000"
 
-## set break-function, default is readline
-brkfun=readline
-
 default_check() {
     pts=7
     check_regexps "$@"
@@ -326,7 +283,7 @@ default_check() {
     '[Test Process Create] PASS'                               \
     '[Test Syscall] PASS'                                      \
     '[Test Process Control] PASS'                              \
-    'memory management: default_pmm_manager'                    \
+    'memory management: best_fit_pmm_manager'                   \
     'check_alloc_page() succeeded!'                             \
     'check_pgdir() succeeded!'                                  \
     'check_boot_pgdir() succeeded!'                             \

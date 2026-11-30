@@ -176,6 +176,175 @@ Requirements（指针与状态约束）：
 4. 明确当前尚不能进行 QEMU / GDB 端到端测试（需等 B、C 完成并达到 M1 里程碑），仅可准备后续 GDB 观察命令与对照清单。
 ```
 
+## B 线——地址空间线（王雅枫，2412832）
+
+### 1. 核对分工与前序代码
+
+```text
+[PROMPT]
+对照 Lab5 练习和三人分工，确认 B 线在模块二、模块三各负责哪些函数，
+以及哪些 Lab2、Lab4 的内存管理代码已经迁入。先做只读核对。
+
+[RELY]
+依据 docs/lab5.md、docs/lab5-workflow.md 和当前 lab5 分支。
+沿 proc.c、pmm.c、vmm.c 检查页分配、页表映射、VMA 管理和进程启动接口。
+
+[GUARANTEE]
+列出函数签名、文件位置及当前状态，梳理实现顺序和与 A、C 两线的调用关系。
+
+[SPECIFICATION]
+分别梳理 do_execve() → load_icode() 和
+do_fork() → copy_mm() → dup_mmap() → copy_range()。
+核对 get_pte()、page_insert()、mm_map()、exit_mmap() 是否可在现有代码上复用。
+```
+
+### 2. 实现 `do_execve()`
+
+```text
+[PROMPT]
+在 code/kern/process/proc.c 实现 do_execve()，让内核线程可以装入嵌入的
+ELF，也让已有用户进程可以替换自己的程序映像。
+
+[RELY]
+current->mm 为 NULL 时，输入来自内核地址空间。用户 exec 的 name 和
+binary 位于旧地址空间。user_mem_check() 核对 VMA 权限，get_pte() 可查
+实际页映射。复用 lock_mm()、mm_count_dec()、exit_mmap()、put_pgdir()
+和 mm_destroy()，后续装载交给 load_icode()。
+
+[GUARANTEE]
+实现 int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)。
+成功后沿用当前 PCB 和 PID，安装新映像并更新进程名。无效输入和临时缓冲
+分配失败应在旧映像拆除前返回错误。
+
+[SPECIFICATION]
+检查区间加法是否溢出，并核对用户输入覆盖的每一页具有 V、U、R 位。
+先把进程名复制到内核缓冲区。替换用户映像时，将 ELF 字节也复制到内核
+可访问的缓冲区，然后切回启动页表并刷新 TLB。旧 mm 引用归零时按顺序
+回收映射、根页表和 mm。调用 load_icode() 后释放 ELF 临时缓冲。如果旧
+映像已拆除且装载失败，进入 do_exit()。首次装载失败则将错误返回给调用者。
+```
+
+### 3. 实现 `load_icode()`
+
+```text
+[PROMPT]
+实现 code/kern/process/proc.c 中的 load_icode()。完成 ELF 检查、用户程序
+段和栈的映射，并为第一次进入用户态准备 trapframe。
+
+[RELY]
+使用 struct elfhdr、struct proghdr 和 ELF_PT_LOAD。沿用 mm_create()、
+setup_pgdir()、mm_map()、pgdir_alloc_page() 和 page2kva()。
+A 线通过 __trapret 恢复寄存器，C 线提供调用 do_execve() 时使用的 trapframe。
+
+[GUARANTEE]
+实现 static int load_icode(unsigned char *binary, size_t size)。
+成功时入口落在可执行段，用户栈可读写且底部保护页未映射。新 mm、根页表
+及用户态现场在全部装载成功后一起交付。失败时回收已分配的资源。
+
+[SPECIFICATION]
+校验 ELF 类型、架构及程序头边界，检查各段的文件偏移、文件长度、内存
+长度和虚拟范围。按 ELF 标志设置 VMA 与 PTE 权限，拒绝段重叠或侵入用户
+栈的布局。物理页先清零，再只复制文件覆盖的字节，保证 BSS 为零。
+设置 tf->epc 为 ELF 入口，tf->gpr.sp 为 USTACKTOP，清 SPP、SIE，
+置 SPIE。安装新页表后刷新 TLB，并用 fence.i 同步后续取指。用 hello 和 testbss 验证
+用户态入口与跨页 BSS，模拟部分分配失败以核对回收。
+```
+
+### 4. 修正 `exit_range()` 的中间页表回收
+
+```text
+[PROMPT]
+检查 ELF 装载、进程退出和分配失败时的页表回收，修正 exit_range()
+判断中间页表目录是否可以释放的条件。
+
+[RELY]
+exit_mmap() 先解除所有 VMA 的叶映射，再按 VMA 调用 exit_range()。
+多个 VMA 可能共用一个中间目录，各自使用不同的末级页表。
+
+[GUARANTEE]
+回收请求范围内的空末级页表。中间目录只有在整张表都没有有效子表时
+才释放，其余 VMA 使用的子表继续有效。
+
+[SPECIFICATION]
+处理完本区间后扫描中间目录的全部表项，根据 PTE_V 判空。覆盖同一目录
+下多个 VMA、跨末级页表的 BSS，以及只分配了部分中间表的失败路径。
+```
+
+### 5. 实现 `copy_range()`
+
+```text
+[PROMPT]
+在 code/kern/mm/pmm.c 实现 copy_range()，把父进程某个用户区间的已映射页
+复制到目标页表，为普通 fork 建立独立的物理页。
+
+[RELY]
+get_pte(pgdir, va, 0) 只查找页表项。pte2page()、page2kva() 可定位源页，
+page_insert() 负责建立目标映射和维护页引用计数。可用 unmap_range()
+与 exit_range() 回滚页和页表。
+
+[GUARANTEE]
+实现 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)。
+保留相同虚拟地址和访问权限。share 为 0 时父子页内容初始相同，之后各自
+独立。share 为 1 时使用同一物理页，并由 page_insert() 累加引用。
+
+[SPECIFICATION]
+校验页对齐、用户区间和目标区间为空。跳过未映射地址，缺少末级页表时
+可推进到下一个页表覆盖区间。普通复制为每个有效源 PTE 分配新页，
+用内核直映地址复制一整页，再按原权限建立目标映射。若失败，释放本次
+新分配的页及已建立的映射，连同失败地址处可能已创建的空页表一起清理。
+验证父子页独立、空洞、权限、共享引用与失败回滚。
+```
+
+### 6. 实现 `dup_mmap()`
+
+```text
+[PROMPT]
+在 code/kern/mm/vmm.c 实现 dup_mmap()，把 copy_range() 接到 VMA 层。
+
+[RELY]
+源 mmap_list 按虚拟地址排序。复用 vma_create()、insert_vma_struct()
+和 copy_range()。调用者持有源 mm 的锁，目标 mm 已分配独立根页表，
+拥有空 VMA 链表，尚未登记进程引用。
+
+[GUARANTEE]
+实现 int dup_mmap(struct mm_struct *to, struct mm_struct *from)。
+子进程拥有独立的 VMA 节点，区间、权限与排序同父进程一致。未映射空洞
+和栈保护页保留。复制失败后，目标 VMA 与映射恢复为空，可再次复制。
+
+[SPECIFICATION]
+从源链表尾部遍历，对每个 VMA 复制起止地址和标志，调用
+copy_range(to->pgdir, from->pgdir, start, end, 0)，复制成功后插入新 VMA。
+当前区间失败时释放其未登记的 VMA，撤销先前成功的映射和 VMA，并复位
+map_count 与 mmap_cache。分别测试 VMA、物理页、页表分配失败和重试。
+```
+
+### 7. 实现 `copy_mm()` 并接好 `do_fork()` 的回收
+
+```text
+[PROMPT]
+在 code/kern/process/proc.c 扩展 copy_mm()，实现内核线程、CLONE_VM
+共享和普通 fork 独立复制三条路径。
+
+[RELY]
+alloc_proc() 已设置 proc->mm = NULL 和 proc->pgdir = boot_pgdir_pa。
+新 mm 通过 mm_create() 和 setup_pgdir() 准备，VMA 及用户页交给
+dup_mmap()。do_fork() 在准备好子进程后还会检查进程数上限。
+
+[GUARANTEE]
+实现 static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)。
+共享时登记一次 mm 引用。独立复制时子进程拥有自己的根页表，PCB 中的
+pgdir 保存其物理地址。失败时不留下子 mm 或共享引用。
+
+[SPECIFICATION]
+父进程没有用户 mm 时沿用启动页表。CLONE_VM 路径直接引用父 mm。
+普通 fork 新建 mm 和根页表，锁住父 mm 后调用 dup_mmap()，及时解锁。
+若复制失败，回收目标根页表和 mm。成功后登记引用和 PCB 字段，再由
+调度路径切换地址空间。do_fork() 在复制成功后若因进程数上限放弃登记，
+撤销这次引用，引用归零时销毁该地址空间。分别验证三条路径、
+分配失败和登记失败。
+```
+
+
 ## C 线——进程生命线（胡楚骅，2413276）
 
 本节根据本次对话中可核对的提示词整理。反复出现的要求统一放在开头：以 WSL 小组仓库的 `lab5` 分支和手册为准，保留前序署名，把本人负责位置的 `YOUR CODE` 换成 `2413276`。A 的 trap 和系统调用、B 的 `copy_mm()`、`do_execve()`、`load_icode()` 按现有接口接入。执行结果以源码和实测日志为准。

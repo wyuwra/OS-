@@ -458,9 +458,13 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         struct Page *src = pte2page(*ptep);
         struct Page *dst = src;
         uint32_t perm = *ptep & PTE_USER;
-        if (!share)
+        if (share)
         {
-            // 普通 fork 为子进程分配独立物理页，再复制整页内容。
+            // 多次 fork 时，子页表也要继承已经存在的 COW 标记。
+            perm |= *ptep & PTE_COW;
+        }
+        else
+        {
             dst = alloc_page();
             if (dst == NULL)
             {
@@ -468,6 +472,11 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
                 goto failed;
             }
             memcpy(page2kva(dst), page2kva(src), PGSIZE);
+            if (*ptep & PTE_COW)
+            {
+                // 已有独立副本，可恢复原先的写权限。
+                perm |= PTE_W;
+            }
         }
         ret = page_insert(to, dst, va, perm);
         if (ret != 0)
@@ -542,7 +551,7 @@ void page_remove(pde_t *pgdir, uintptr_t la)
 // edited are the ones currently in use by the processor.
 void tlb_invalidate(pde_t *pgdir, uintptr_t la)
 {
-    asm volatile("sfence.vma %0" : : "r"(la));
+    asm volatile("sfence.vma %0" : : "r"(la) : "memory");
 }
 
 // pgdir_alloc_page - call alloc_page & page_insert functions to

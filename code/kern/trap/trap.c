@@ -193,9 +193,15 @@ void exception_handler(struct trapframe *tf) {
             tf->epc += 4;
             syscall();
             break;
+        case CAUSE_STORE_PAGE_FAULT:
+            if (!trap_in_kernel(tf) && current != NULL &&
+                cow_handle_store_fault(current->mm, tf->tval) == 0) {
+                // 保留 epc，sret 后重试原来的写指令。
+                break;
+            }
+            /* fall through */
         case CAUSE_FETCH_PAGE_FAULT:
         case CAUSE_LOAD_PAGE_FAULT:
-        case CAUSE_STORE_PAGE_FAULT:
         case CAUSE_FETCH_ACCESS:
         case CAUSE_LOAD_ACCESS:
         case CAUSE_STORE_ACCESS:

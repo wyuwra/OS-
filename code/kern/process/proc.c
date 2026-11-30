@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -414,8 +415,6 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
             mm_destroy(mm);
             return ret;
         }
-        // 新物理页可能存有用户指令，确保后续取指能看到复制后的内容。
-        asm volatile("fence.i" ::: "memory");
     }
 
     // 地址空间就绪后再登记引用，并为 proc_run() 保存根页表物理地址。
@@ -1135,6 +1134,11 @@ init_main(void *arg)
               (unsigned long)initial_free_bytes, (unsigned long)final_free_bytes);
     }
     cprintf("init check memory pass.\n");
+
+#ifdef DEBUG_GRADE
+    // 评分用例结束后主动关闭 QEMU，让脚本读取完整的串口输出。
+    sbi_shutdown();
+#endif
 
     current->wait_state = 0;
     current->state = PROC_SLEEPING;
