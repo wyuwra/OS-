@@ -31,12 +31,18 @@ HOSTCC		:= gcc
 HOSTCFLAGS	:= -Wall -O2
 
 GDB		:= $(GCCPREFIX)gdb
+# gdb 远程调试端口，可用 make debug GDBPORT=xxxx 或环境变量覆盖
+GDBPORT	?= 1234
 
 CC		:= $(GCCPREFIX)gcc
 CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
+# 新版 GCC/binutils 把 CSR 与 fence.i 拆成 zicsr、zifencei 扩展，需显式启用；
+# 旧版工具链（如 GCC 8.3）不认识这些扩展名，探测失败时不添加，保持原行为。
+RISCV_ARCH_EXT := $(shell $(GCCPREFIX)gcc -march=rv64imafdc_zicsr_zifencei -mabi=lp64d -E -x c /dev/null >/dev/null 2>&1 && echo -march=rv64imafdc_zicsr_zifencei -mabi=lp64d)
+CFLAGS	+= $(RISCV_ARCH_EXT)
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld
@@ -227,14 +233,14 @@ debug: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
 		-machine virt \
 		-nographic \
 		-bios default \
-		-device loader,file=$(UCOREIMG),addr=0x80200000\
-		-s -S
+		-device loader,file=$(UCOREIMG),addr=0x80200000 \
+		-gdb tcp::$(GDBPORT) -S
 
 gdb:
 	riscv64-unknown-elf-gdb \
     -ex 'file bin/kernel' \
     -ex 'set arch riscv:rv64' \
-    -ex 'target remote localhost:1234'
+    -ex 'target remote localhost:$(GDBPORT)'
 
 spike: $(UCOREIMG)
 	$(V)$(SPIKE) $(UCOREIMG)
