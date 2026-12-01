@@ -605,6 +605,40 @@ stateDiagram-v2
 
 三位成员各自在自己的环境中验证，使用的编译器版本不同（GCC 8.3.0、13.2.0、15.1.0），因此下面按环境分别记录。各环境的整体结果是：除 `divzero` 受编译器影响外，其余用例全部通过，加入 COW 后的完整评分为 `130/130`。
 
+### 测试结果
+
+| 检查 | 实测结果 |
+| --- | --- |
+| `hello`、默认 `exit`、`yield`、`badarg`、`spin` | 通过，覆盖用户态启动、退出回收、让出 CPU、非法等待参数和终止自旋进程 |
+| `waitkill` | 首次运行在 12 秒截止时只打印 `kill parent ok.`；延长运行窗口后约 12.2 秒通过，依次输出 `kill parent ok.`、`kill child1 ok.` 和内存检查通过消息 |
+| `forktest`、`forktree`（内存检查修正后） | 分别覆盖 32 个孩子和 31 个树节点，全部回收，并打印 `init check memory pass.` |
+| 完整 `make grade`（C 线，GCC 15.1.0） | 适配副本由 `116/130` 提升到 `123/130`，13 个用例中 12 个通过 |
+| 完整 `make grade`（B 线，GCC 8.3.0，加入 COW 并修正评分脚本后） | `130/130`，13 个用例全部通过 |
+| 完整 `make grade`（A 线复验，GCC 13.2.0，仓库当前代码） | `123/130`，只有 `divzero` 未通过 |
+| 默认 `exit` 用例下的双重 GDB 调试 | 用户态 `ecall` → S 态 `trap()` → `sret` 回到 `0x800104` 的完整往返均与预期一致，详见第四节“分支任务” |
+
+**测试截图：**
+
+默认 `exit` 用例的 `make qemu` 输出：
+
+![make qemu：exit 用例通过，内存检查通过](./images/lab5-qemu.png)
+
+B 线环境（GCC 8.3.0）下的 `make grade`：
+
+![make grade：130/130](./images/lab5-grade.png)
+
+A 线环境（GCC 13.2.0）下复验的 `make grade`：
+
+![make grade：123/130，仅 divzero 未通过](./images/lab5-grade-gcc13.png)
+
+双重 GDB 调试的截图见第四节“分支任务：双重 GDB 调试 `ecall` / `sret`”。
+
+### 未通过项：`divzero`
+
+`divzero` 用 C 表达式 `1 / zero` 测试除零。在本次构建的 `main` 反汇编中没有看到除法指令，串口实际输出 `value is 0.`，而评分脚本期望 `value is -1.`。这说明扣分来自测试程序本身的编译结果，而非进程管理代码：用例结束后用户进程仍被正常回收，也打印了内存检查通过消息。曾讨论过改用显式 `divw` 的测试方案，但没有写进仓库，这里保留实测分数。
+
+三条线用三个版本的编译器构建同一份代码，`divzero` 的结果分成两种：B 线用 GCC 8.3.0 构建时通过；C 线用 GCC 15.1.0、A 线用 GCC 13.2.0 构建时都只在这一项扣 7 分，其余 12 个用例全部通过。这进一步说明，这项差异来自编译器对除零表达式的处理，与内核代码无关。
+
 ### 环境适配说明
 
 原样构建时遇到下面几个与 C 线代码无关的环境问题。为了运行 C 线用例，C 线只在临时副本中处理，均未提交：
@@ -623,40 +657,6 @@ A 线用 GCC 13.2.0 复验时，遇到下面两个问题，处理已提交到仓
 |---|---|
 | `vmm.c` 中的 `fence.i` 报 `extension 'zifencei' required` | `Makefile` 先探测编译器是否接受 `-march=rv64imafdc_zicsr_zifencei`，接受才加上；旧版工具链探测失败时不加，行为不变 |
 | `make debug` 的 1234 端口被 Windows 进程占用（WSL mirrored 网络） | `Makefile` 增加 `GDBPORT ?= 1234`，`debug`、`gdb` 两个目标都使用它，可用 `make debug GDBPORT=23456` 或环境变量覆盖 |
-
-### 测试结果
-
-| 检查 | 实测结果 |
-| --- | --- |
-| `hello`、默认 `exit`、`yield`、`badarg`、`spin` | 通过，覆盖用户态启动、退出回收、让出 CPU、非法等待参数和终止自旋进程 |
-| `waitkill` | 首次运行在 12 秒截止时只打印 `kill parent ok.`；延长运行窗口后约 12.2 秒通过，依次输出 `kill parent ok.`、`kill child1 ok.` 和内存检查通过消息 |
-| `forktest`、`forktree`（内存检查修正后） | 分别覆盖 32 个孩子和 31 个树节点，全部回收，并打印 `init check memory pass.` |
-| 完整 `make grade`（C 线，GCC 15.1.0） | 适配副本由 `116/130` 提升到 `123/130`，13 个用例中 12 个通过 |
-| 完整 `make grade`（B 线，GCC 8.3.0，加入 COW 并修正评分脚本后） | `130/130`，13 个用例全部通过 |
-| 完整 `make grade`（A 线复验，GCC 13.2.0，仓库当前代码） | `123/130`，只有 `divzero` 未通过 |
-| 默认 `exit` 用例下的双重 GDB 调试 | 用户态 `ecall` → S 态 `trap()` → `sret` 回到 `0x800104` 的完整往返均与预期一致，详见第四节“分支任务” |
-
-### 未通过项：`divzero`
-
-`divzero` 用 C 表达式 `1 / zero` 测试除零。在本次构建的 `main` 反汇编中没有看到除法指令，串口实际输出 `value is 0.`，而评分脚本期望 `value is -1.`。这说明扣分来自测试程序本身的编译结果，而非进程管理代码：用例结束后用户进程仍被正常回收，也打印了内存检查通过消息。曾讨论过改用显式 `divw` 的测试方案，但没有写进仓库，这里保留实测分数。
-
-三条线用三个版本的编译器构建同一份代码，`divzero` 的结果分成两种：B 线用 GCC 8.3.0 构建时通过；C 线用 GCC 15.1.0、A 线用 GCC 13.2.0 构建时都只在这一项扣 7 分，其余 12 个用例全部通过。这进一步说明，这项差异来自编译器对除零表达式的处理，与内核代码无关。
-
-**测试截图：**
-
-默认 `exit` 用例的 `make qemu` 输出：
-
-![make qemu：exit 用例通过，内存检查通过](./images/lab5-qemu.png)
-
-B 线环境（GCC 8.3.0）下的 `make grade`：
-
-![make grade：130/130](./images/lab5-grade.png)
-
-A 线环境（GCC 13.2.0）下复验的 `make grade`：
-
-![make grade：123/130，仅 divzero 未通过](./images/lab5-grade-gcc13.png)
-
-双重 GDB 调试的截图见第四节“分支任务：双重 GDB 调试 `ecall` / `sret`”。
 
 ---
 
