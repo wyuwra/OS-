@@ -240,6 +240,18 @@ Requirements（指针与状态约束）：
 
 答：当时终端 3 的 GDB 已经退出，QEMU 还在运行，直接结束 QEMU 进程即可。`Ctrl+A X` 无效的常见原因有：三个键同时按下；VS Code 拦截了 `Ctrl+A`；QEMU 正被终端 3 的 GDB 暂停，无法响应键盘。任何时候都可以用 `pkill -f qemu-system-riscv64` 结束 QEMU。
 
+### 评分复验：`divzero`（实操中的提问与简答）
+
+工具：Claude Code（Claude Opus 5.5）。这是 B 线加入 COW、三线代码都合入后，我用 GCC 13.2.0 复验 `make grade` 时的两次提问。
+
+**1. 问：我们的 lab5 样例是否能全部通过？**
+
+答：先把本地 `lab5` 快进到远端最新提交，再在 `code/` 下运行 `make grade`，得分 `123/130`，只有 `divzero` 失败：期望 `value is -1.`，实际输出 `value is 0.`。查看 `obj/user/divzero.asm`，`main` 中没有除法指令，只有 `addiw`、`sltiu` 和分支，说明 GCC 13.2.0 在 `-O2` 下把除零当作未定义行为，将 `1 / zero` 化简成条件选择。内核后续的进程回收和内存检查都正常，扣分与内核代码无关。用同样的参数单独编译 `divzero.c` 比较后发现，加上 `-fnon-call-exceptions` 会重新生成 `divw`。给出两个方案：方案一，在 `Makefile` 中只为用户程序加这个选项（推荐，不改课程提供的测试程序）；方案二，把 `zero` 改成 `volatile int`。
+
+**2. 问：按方案一改，结果更新到报告。**
+
+答：在 `code/Makefile` 的 `UCFLAGS` 中加入 `-fnon-call-exceptions` 并写明原因，确认评分脚本 `tools/inject.py` 对 `Makefile` 的注入不受影响。重新运行 `make grade`，13 个用例全部通过，得分 `130/130`。报告第五节新增修复后的评分截图和结果行，`divzero` 小节改写为原因与修复，环境适配表补上这一项；修复前的 `123/130` 截图作为对比保留。
+
 ## B 线——地址空间线（王雅枫，2412832）
 
 ### 1. 核对分工与前序代码

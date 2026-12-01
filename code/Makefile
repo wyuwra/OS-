@@ -116,6 +116,10 @@ USRCDIR		+= user
 ULIBDIR		+= user/libs
 
 UCFLAGS		+= $(addprefix -I,$(UINCLUDE))
+# 新版 GCC（如 13.x）在 -O2 下把 `1 / x` 视为 x 非零，改写为条件选择而不生成 div 指令，
+# 导致 divzero 得到 0 而非 RISC-V 硬件语义的 -1。-fnon-call-exceptions 让 GCC 认为除法可能陷入，
+# 从而保留真实的 div 指令；旧版工具链同样支持该选项，仅作用于用户程序。
+UCFLAGS		+= -fnon-call-exceptions
 USER_BINS	:=
 
 $(call add_files_cc,$(call listf_cc,$(ULIBDIR)),ulibs,$(UCFLAGS))

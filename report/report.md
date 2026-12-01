@@ -603,7 +603,7 @@ stateDiagram-v2
 
 ## 五、测试与验证
 
-三位成员各自在自己的环境中验证，使用的编译器版本不同（GCC 8.3.0、13.2.0、15.1.0），因此下面按环境分别记录。各环境的整体结果是：除 `divzero` 受编译器影响外，其余用例全部通过，加入 COW 后的完整评分为 `130/130`。
+三位成员各自在自己的环境中验证，使用的编译器版本不同（GCC 8.3.0、13.2.0、15.1.0），因此下面按环境分别记录。较新的 GCC（13.2.0、15.1.0）会把 `divzero` 中的除零表达式优化掉，导致这一项扣分；在 `Makefile` 中为用户程序加上 `-fnon-call-exceptions` 后，A 线用 GCC 13.2.0 复验也得到 `130/130`，13 个用例全部通过。
 
 ### 测试结果
 
@@ -614,7 +614,8 @@ stateDiagram-v2
 | `forktest`、`forktree`（内存检查修正后） | 分别覆盖 32 个孩子和 31 个树节点，全部回收，并打印 `init check memory pass.` |
 | 完整 `make grade`（C 线，GCC 15.1.0） | 适配副本由 `116/130` 提升到 `123/130`，13 个用例中 12 个通过 |
 | 完整 `make grade`（B 线，GCC 8.3.0，加入 COW 并修正评分脚本后） | `130/130`，13 个用例全部通过 |
-| 完整 `make grade`（A 线复验，GCC 13.2.0，仓库当前代码） | `123/130`，只有 `divzero` 未通过 |
+| 完整 `make grade`（A 线复验，GCC 13.2.0，修复前） | `123/130`，只有 `divzero` 未通过 |
+| 完整 `make grade`（A 线复验，GCC 13.2.0，用户程序加 `-fnon-call-exceptions` 后，仓库当前代码） | `130/130`，13 个用例全部通过 |
 | 默认 `exit` 用例下的双重 GDB 调试 | 用户态 `ecall` → S 态 `trap()` → `sret` 回到 `0x800104` 的完整往返均与预期一致，详见第四节“分支任务” |
 
 **测试截图：**
@@ -627,17 +628,34 @@ B 线环境（GCC 8.3.0）下的 `make grade`：
 
 ![make grade：130/130](./images/lab5-grade.png)
 
-A 线环境（GCC 13.2.0）下复验的 `make grade`：
+A 线环境（GCC 13.2.0）下复验的 `make grade`，修复前：
 
 ![make grade：123/130，仅 divzero 未通过](./images/lab5-grade-gcc13.png)
 
+同一环境下，为用户程序加上 `-fnon-call-exceptions` 后重新评分：
+
+![make grade：130/130，divzero 通过](./images/lab5-grade-gcc13-fixed.png)
+
 双重 GDB 调试的截图见第四节“分支任务：双重 GDB 调试 `ecall` / `sret`”。
 
-### 未通过项：`divzero`
+### `divzero` 扣分的原因与修复
 
-`divzero` 用 C 表达式 `1 / zero` 测试除零。在本次构建的 `main` 反汇编中没有看到除法指令，串口实际输出 `value is 0.`，而评分脚本期望 `value is -1.`。这说明扣分来自测试程序本身的编译结果，而非进程管理代码：用例结束后用户进程仍被正常回收，也打印了内存检查通过消息。曾讨论过改用显式 `divw` 的测试方案，但没有写进仓库，这里保留实测分数。
+`divzero` 用 C 表达式 `1 / zero` 测试除零，`zero` 是值为 0 的全局变量。RISC-V 的整数除法遇到除数为 0 时不会产生异常，而是返回全 1，也就是 `-1`，所以评分脚本期望输出 `value is -1.`。
 
-三条线用三个版本的编译器构建同一份代码，`divzero` 的结果分成两种：B 线用 GCC 8.3.0 构建时通过；C 线用 GCC 15.1.0、A 线用 GCC 13.2.0 构建时都只在这一项扣 7 分，其余 12 个用例全部通过。这进一步说明，这项差异来自编译器对除零表达式的处理，与内核代码无关。
+三条线用三个版本的编译器构建同一份代码，`divzero` 的结果分成两种：B 线用 GCC 8.3.0 构建时通过；C 线用 GCC 15.1.0、A 线用 GCC 13.2.0 构建时都只在这一项扣 7 分，其余 12 个用例全部通过，串口实际输出 `value is 0.`。查看 GCC 13.2.0 生成的 `obj/user/divzero.asm`，`main` 中没有任何除法指令，只有下面这段比较和分支：
+
+```asm
+lw      a4,-1344(a4)    # a4 = zero
+addiw   a5,a4,1         # a5 = zero + 1
+sltiu   a5,a5,3         # (unsigned)(zero + 1) < 3 ?
+sext.w  a1,a4           # 是：结果取 zero
+bnez    a5,80055c
+li      a1,0            # 否：结果取 0
+```
+
+C 标准规定除以 0 是未定义行为，新版 GCC 便假设除数不为 0，把整数 `1 / x` 化简成“`x` 为 `1` 或 `-1` 时结果是 `x`，否则是 `0`”。`zero` 等于 0 时落在“结果取 `zero`”这一支，于是打印 `0`，根本没有执行到 `div` 指令。这说明扣分来自测试程序的编译结果，而非内核代码：用例结束后用户进程仍被正常回收，也打印了 `init check memory pass.`。
+
+修复方法是在 `code/Makefile` 中只为用户程序（`UCFLAGS`）加上 `-fnon-call-exceptions`。这个选项让 GCC 把可能陷入的指令（包括除法）当作可能抛出异常，从而不再做上述化简。加上后，`divzero.c` 的编译结果中重新出现了 `divw` 指令，串口输出 `value is -1.`，完整 `make grade` 为 `130/130`。之所以不改 `user/divzero.c`（例如把 `zero` 声明为 `volatile`），是为了不改动课程提供的测试程序；选项只作用于用户程序，内核的编译选项不变，GCC 8.3.0 同样支持这个选项，不影响旧版工具链。
 
 ### 环境适配说明
 
@@ -651,12 +669,13 @@ A 线环境（GCC 13.2.0）下复验的 `make grade`：
 | QEMU 对非叶页表项的检查不通过 | 清除非叶页表项的 `PTE_U`，同步其自检 |
 | 评分脚本的 QEMU 停止方式、Best-Fit 名称匹配不一致 | 在临时副本中适配 |
 
-A 线用 GCC 13.2.0 复验时，遇到下面两个问题，处理已提交到仓库：
+A 线用 GCC 13.2.0 复验时，遇到下面三个问题，处理已提交到仓库：
 
 | 现象 | 处理 |
 |---|---|
 | `vmm.c` 中的 `fence.i` 报 `extension 'zifencei' required` | `Makefile` 先探测编译器是否接受 `-march=rv64imafdc_zicsr_zifencei`，接受才加上；旧版工具链探测失败时不加，行为不变 |
 | `make debug` 的 1234 端口被 Windows 进程占用（WSL mirrored 网络） | `Makefile` 增加 `GDBPORT ?= 1234`，`debug`、`gdb` 两个目标都使用它，可用 `make debug GDBPORT=23456` 或环境变量覆盖 |
+| `divzero` 输出 `value is 0.`，`make grade` 为 `123/130`（GCC 13.2.0 把 `1 / zero` 化简掉，不生成除法指令） | `Makefile` 中为用户程序的 `UCFLAGS` 加上 `-fnon-call-exceptions`，重新评分为 `130/130`，详见上文 |
 
 ---
 
