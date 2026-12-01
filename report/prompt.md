@@ -176,6 +176,70 @@ Requirements（指针与状态约束）：
 4. 明确当前尚不能进行 QEMU / GDB 端到端测试（需等 B、C 完成并达到 M1 里程碑），仅可准备后续 GDB 观察命令与对照清单。
 ```
 
+### 分支任务：双重 GDB 调试（实操中的提问与简答）
+
+工具：Claude Code（Claude Opus 5.5）。这一部分是 B、C 两线合入后，我实际操作双重 GDB 时提出的问题，按时间顺序记录，回答只保留要点。
+
+**1. 问：pull 队友的工作，并告诉我我的工作是否还有别的依赖。**
+
+答：`lab5` 已快进到 `0aafbe2`，B、C 两线的代码都已合入，gdb 分支任务需要的 `obj/__user_exit.out` 能生成，用户程序也能进入 U 态。QEMU 4.1.1 是带调试符号编译的，可以做双重 GDB。新出现的阻碍是：B 线的 COW 代码用了 `fence.i`，本机 GCC 13.2 需要加 `-march=..._zicsr_zifencei` 才能编译通过。另外，B 线在 `exception_handler` 中加了 COW 分支，需要复核，`ecall` 分支没有受影响。
+
+**2. 问：调试流程是什么？**
+
+答：用三个终端。终端 1 运行 `make debug`；终端 2 运行 `make gdb`，执行 `add-symbol-file obj/__user_exit.out` 后在用户态 `syscall` 的 `ecall` 处设断点；终端 3 用 GDB 附加 QEMU，在 `trans_ecall`、`riscv_cpu_do_interrupt` 处设断点。`ecall` 观察完后删掉这些断点，再让 ucore 停在 `__trapret` 的 `sret`，改在 `trans_sret`、`helper_sret` 处设断点。（后面实测发现，这一版流程里的 `si` 和读取 `sstatus` 都行不通，见第 8 问。）
+
+**3. 问：`make debug` 出错：`-s: Failed to find an available port: Address already in use`。**
+
+答：WSL 中没有程序占用 1234。用 Windows 的 `netstat` 查到，是 `services.exe` 在监听 1234。本机 WSL 使用 `networkingMode=mirrored`，和 Windows 共用端口。可以改用别的端口启动 QEMU（`-gdb tcp::1235 -S`），`make gdb` 也连到同一个端口。
+
+**4. 问：如果以后演示时遇到端口占用怎么办，每次都改吗？**
+
+答：不用每次都改。在 `Makefile` 中把端口改成变量 `GDBPORT ?= 1234`，`debug` 和 `gdb` 两个目标都用它。临时换端口时写 `make debug GDBPORT=xxxx`，也可以在 `~/.zshrc` 里 `export GDBPORT=xxxx`，一劳永逸。
+
+**5. 问：哪些端口被占用每次都不一样，如何释放、查看？**
+
+答：本机的 TCP 动态端口范围被改成了 1024–15000，Hyper-V/WinNAT 每次开机都会从这个范围里随机保留几段 100 个的端口。查看已保留的范围：`netsh interface ipv4 show excludedportrange protocol=tcp`；最可靠的检查方法是直接试绑一下端口。解决办法有两种：方案 A，改用动态范围之外的端口（如 23456）；方案 B，用管理员权限把动态端口范围恢复为默认的 49152 起，然后重启。
+
+**6. 问：用方案 A，帮我加进 zshrc。**
+
+答：已在 `~/.zshrc` 中加入 `export GDBPORT=23456`。新开的终端里，`make debug` 和 `make gdb` 都会使用 23456。
+
+**7. 问：`make debug` 卡死。**
+
+答：没有卡死。QEMU 已经在监听端口，`-S` 让 CPU 上电即暂停，所以连 OpenSBI 的信息都不会打印。去终端 2 执行 `make gdb` 并 `c` 之后才会有输出。退出 QEMU 时，先按 `Ctrl+A`，松开后再按 `X`。
+
+**8. 问：改进调试文档，我不知道“重点看这几件事”具体要在哪里看。**
+
+答：用脚本把双重调试实际跑了一遍，把每件事落实到源码行、命令和实测值。例如，第 545 行看 `cause`，第 552/555 行看 `deleg = 0xb109`，第 566 行看 `scause`、`sepc`、`pc`、`mstatus`，执行 `n` 后看 `priv` 由 0 变为 1；`helper_sret` 中看 `sepc = 0x800104`、`prev_priv = 0`。同时纠正了旧流程中的错误：
+- 在 `ecall`/`sret` 上 `si` 会跨过整个系统调用，因为 GDB 用 `pc + 4` 处的临时断点模拟单步。改为在目标地址上设断点后再 `c`。
+- 终端 2 读不到 CSR（报 `remote failure reply '14'`）。改看 `trap()` 中的 `tf`，或者终端 3 中的 `env`。
+- 内核调用 SBI 的 `ecall` 也会命中 QEMU 断点，因此断点要加条件 `priv == 0`。
+- QEMU 4.1.1 的 `helper_sret` 把 `SPIE` 置 0，不是 1。
+
+**9. 问：我已经按之前的步骤到了终端 3 看寄存器的地方，不想重新跑一遍，现在跟着新流程怎么做？**
+
+答：先用 `p cs->exception_index`、`p ((RISCVCPU *)cs)->env.priv`、`p/x ((RISCVCPU *)cs)->env.pc` 确认停住的是用户态那次 `ecall`（8、0、`0x800100`）。如果不是，就 `delete`，换成条件断点，然后 `c`。之后按新流程用 `tbreak` 跳到第 545/555/566 行查看。看完 `delete`、`c`，再在终端 2 用 `b trap if tf->cause == 8` 抓下一次系统调用，核对 `tf`。
+
+**10. 问：（终端 3 换成条件断点并 `c` 之后）现在没有 GDB 输入框。**
+
+答：正常现象。`c` 之后，GDB 要等断点命中才会把提示符交还给你，想立刻拿回提示符就按 `Ctrl+C`。如果终端 2 已经停在 `0x800104`，说明这次 `ecall` 已经过去了，在终端 2 设 `b *0x800100` 抓下一次即可。
+
+**11. 问：`p/x ctx->base.pc_next` 报 `No symbol "ctx" in current context`，正常吗？**
+
+答：正常。`ctx` 是 `trans_ecall` 的参数，你现在停在 `riscv_cpu_do_interrupt`，这个函数里没有它。`trans_ecall` 的断点之前已被 `delete` 删掉，这一轮直接看执行阶段即可。
+
+**12. 问：文档 4.2 节在 `trans_ecall` 执行观察命令后按 `c`，就无法输入后续指令了，后面的第二站该做什么？**
+
+答：正常情况下，按 `c` 后会马上停在 `riscv_cpu_do_interrupt`。一直不停，说明这个断点已经不存在了。按 `Ctrl+C`，用 `info breakpoints` 查看，补上两个条件断点，再在终端 2 抓下一次系统调用。文档 4.2 节末尾也补上了这条说明。
+
+**13. 问：VS Code 拆分终端我要竖着拆，默认永远横向。**
+
+答：VS Code 没有单独设置拆分方向的选项。终端面板在底部时，拆分出的终端左右并排；把面板移到右侧（`workbench.panel.defaultLocation: "right"`）后，拆分出的终端上下排列。也可以把终端开在编辑器区域，自由拖放位置。
+
+**14. 问：`make debug` 退不出去。**
+
+答：当时终端 3 的 GDB 已经退出，QEMU 还在运行，直接结束 QEMU 进程即可。`Ctrl+A X` 无效的常见原因有：三个键同时按下；VS Code 拦截了 `Ctrl+A`；QEMU 正被终端 3 的 GDB 暂停，无法响应键盘。任何时候都可以用 `pkill -f qemu-system-riscv64` 结束 QEMU。
+
 ## B 线——地址空间线（王雅枫，2412832）
 
 ### 1. 核对分工与前序代码

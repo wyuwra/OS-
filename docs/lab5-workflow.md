@@ -48,11 +48,11 @@
 
 ### 分支任务 gdb
 
-- [ ] `add-symbol-file obj/__user_exit.out`，在用户态 `syscall` 的 `ecall` 前停住
-- [ ] 观察 QEMU 处理 `ecall` 的流程并阅读相关源码
-- [ ] 观察 QEMU 处理 `sret` 的流程并阅读相关源码
-- [ ] 了解 TCG Translation，并与 lab2 的双重 gdb 实验对照
-- [ ] 记录有趣细节、AI 交互过程，整理进报告
+- [x] `add-symbol-file obj/__user_exit.out`，在用户态 `syscall` 的 `ecall` 前停住
+- [x] 观察 QEMU 处理 `ecall` 的流程并阅读相关源码
+- [x] 观察 QEMU 处理 `sret` 的流程并阅读相关源码
+- [x] 了解 TCG Translation，并与 lab2 的双重 gdb 实验对照
+- [x] 记录有趣细节、AI 交互过程，整理进报告
 
 ## B：地址空间线
 

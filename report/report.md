@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab5：用户程序 |
 | **小组成员** | 2412832-王雅枫、2413276-胡楚骅、2412737-罗元伟 |
-| **完成日期** | 2026-11-29 |
+| **完成日期** | 2026-12-01 |
 | **提交分支** | `lab5` |
 | **代码位置** | `code/` |
 
@@ -39,7 +39,7 @@
 | 成员 | AI 编程工具 | 底层模型 | 备注 |
 |------|------------|---------|------|
 | 2413276-胡楚骅 | Codex（WSL 中使用 GPT 修改代码）；Antigravity（手册学习、提示词与报告整理） | GPT-6.2 Sol、Claude Sonnet 5.5 | C 线的实现与验证 |
-| 2412737-罗元伟 | 待补充 | 待补充 | A 线 |
+| 2412737-罗元伟 | Claude Code（终端 Agent）；Antigravity（agy） | Claude Opus 5.5；Gemini 4 Neon | A 线的代码实现、双重 GDB 调试与报告整理 |
 | 2412832-王雅枫 | Codex | GPT-6 系列 | B 线的代码实现、问题排查与提示词整理 |
 
 **说明：**
@@ -55,6 +55,8 @@ C 线的验证环境如下：
 | 模拟器 | QEMU 7.0.0 |
 
 B 线使用 Ubuntu 24.04 LTS（WSL2）、SiFive RISC-V GCC 8.3.0（2020.04.1）和 QEMU 4.1.1。
+
+A 线使用 Ubuntu 24.04 LTS（WSL2）、`riscv64-unknown-elf-gcc` 13.2.0 和从源码编译、保留调试符号的 QEMU 4.1.1。双重 GDB 调试时，ucore 一侧用 `riscv64-unknown-elf-gdb`（GDB 15.1），QEMU 一侧用宿主机 x86-64 的 GDB 15.1。
 
 ---
 
@@ -78,6 +80,13 @@ Lab4 的所有线程都运行在 S 态，共享内核地址空间。Lab5 要让�
 
 ### 3.2 功能的逐步实现
 
+A 线沿着一次系统调用的路径，从返回端往入口端分三步实现，最后用调试验证：
+
+1. **先把 `RESTORE_ALL` 扩成双向返回**。所有进入 U 态的路径最后都要经过 `__trapret` 和 `sret`，包括 C 线 `kernel_execve` 第一次进入用户态。返回 U 态前，还要把内核栈顶写回 `sscratch`，这样下次陷入时 `SAVE_ALL` 才能换到内核栈。
+2. **再让 `exception_handler` 识别 `CAUSE_USER_ECALL`**。先把 `epc` 前移 4，再进入 `syscall()`。这一步要在分发表之前确定，因为 `sys_fork` 会复制当前 `trapframe`，子进程也必须从 `ecall` 的下一条指令开始执行。
+3. **最后写 `syscall()` 分发表和各个 `sys_*`**。它们只负责解包参数和检查用户指针，具体语义交给 B、C 两线的 `do_*`。这些函数完成前，A 线只要求三个文件单独编译通过，链接失败属于预期。
+4. **三线联调通过后做双重 GDB 调试**。用 QEMU 源码级调试观察 `ecall` 和 `sret` 的模拟过程，核对前面实现所依赖的硬件行为：`sepc` 指向 `ecall` 本身，`SPP` 决定 `sret` 返回哪个特权级。
+
 B 线先实现新的程序映像如何交给进程，再处理父进程的地址空间如何传给子进程。装载阶段先梳理 `do_execve()` 替换旧映像的时机，再用 `load_icode()` 建立程序段和用户栈。复制阶段从最底层的 `copy_range()` 做起，先确认单页内容、权限和失败回收，再接上按 VMA 遍历的 `dup_mmap()`，最后让 `copy_mm()` 根据创建方式选择共享或复制。
 
 C 线按依赖顺序分四步完成：
@@ -90,6 +99,120 @@ C 线按依赖顺序分四步完成：
 ---
 
 ## 四、实验内容与实现
+
+### 功能模块：A 线——特权级边界线
+
+**负责人：** 2412737-罗元伟（前序代码提交 `5987aba`，A 线代码提交 `93ad6b0`）
+
+#### 模块功能描述
+
+**需要实现/修改的函数：**
+
+```c
+// kern/trap/trapentry.S
+.macro RESTORE_ALL                         // 双向返回：按 SPP 决定是否把内核栈顶写回 sscratch
+
+// kern/trap/trap.c
+void exception_handler(struct trapframe *tf);   // 新增 CAUSE_USER_ECALL，区分用户态/内核态访存异常
+
+// kern/syscall/syscall.c
+void syscall(void);                              // 取调用号和参数，查分发表，把返回值写回 a0
+static bool user_ptr_ok(const void *addr, size_t len, bool write);
+static int sys_exit(uint64_t arg[]);    static int sys_fork(uint64_t arg[]);
+static int sys_wait(uint64_t arg[]);    static int sys_exec(uint64_t arg[]);
+static int sys_yield(uint64_t arg[]);   static int sys_kill(uint64_t arg[]);
+static int sys_getpid(uint64_t arg[]);  static int sys_putc(uint64_t arg[]);
+static int sys_pgdir(uint64_t arg[]);
+```
+
+**功能说明：**
+
+A 线负责用户态和内核态之间的这道边界：用户程序如何进入内核，内核处理完以后又如何回到用户程序。
+
+1. **进入内核：`SAVE_ALL` 与 `sscratch` 换栈。** 这里约定，CPU 在 U 态运行时 `sscratch` 保存本进程的内核栈顶，在 S 态运行时为 0。陷入后，第一条指令 `csrrw sp, sscratch, sp` 交换两者。交换后 `sp` 不为 0，说明来自用户态，此时已经换到内核栈；`sp` 为 0，说明来自内核态，就从 `sscratch` 取回原来的内核 `sp`。随后在栈上建立 36 个槽的 `trapframe`：槽 0–31 保存通用寄存器，槽 32–35 保存 `sstatus`、`sepc`、`stval`、`scause`。保存完后把 `sscratch` 清零，表示“现在在内核里”。
+2. **识别系统调用：`exception_handler`。** `CAUSE_USER_ECALL` 分支先执行 `tf->epc += 4`，再调用 `syscall()`。硬件写入的 `sepc` 指向 `ecall` 本身，不前移的话，返回后会再执行一次 `ecall`。前移必须放在 `syscall()` 之前，因为 `sys_fork` 会把当前 `trapframe` 复制给子进程，子进程同样要从下一条指令开始执行。用户态的访存异常只给当前进程置 `PF_EXITING`，由 `trap()` 在返回用户态前统一调用 `do_exit(-E_KILLED)`；内核态的访存异常说明内核本身有错，直接 `panic`。后来 B 线做写时复制时，在 `CAUSE_STORE_PAGE_FAULT` 前插入了 COW 处理，处理失败时继续落入原有的分支，`ecall` 分支不受影响。
+3. **分发：`syscall()` 与 `sys_*`。** 按用户库 `user/libs/syscall.c` 的约定，`a0` 存调用号，`a1`–`a5` 存参数。调用号先按有符号数检查范围，再检查分发表中是否登记了这一项，负数、越界和未登记的编号都返回 `-E_INVAL`，不让用户程序触发内核 `panic`。各个 `sys_*` 只负责解包参数和检查用户指针：`sys_wait` 的 `store` 必须可写，`sys_exec` 的 `name` 和 `binary` 必须可读，检查通过 `user_mem_check` 完成。`badarg` 用例正是传入 `0xC0000000` 这样的内核地址，来验证这项检查。
+4. **返回用户态：`RESTORE_ALL` 与 `sret`。** 先从 `trapframe` 取出保存的 `sstatus`。如果 `SPP = 0`（要返回 U 态），就把 `sp + 36*REGBYTES`，也就是本进程的内核栈顶，写回 `sscratch`；如果 `SPP = 1`（要返回 S 态），`sscratch` 保持为 0。然后恢复 `sstatus`、`sepc` 和全部通用寄存器，最后恢复 `sp`，执行 `sret`。
+
+与其他两线的接口：`sys_*` 调用 C 线的 `do_fork`、`do_wait`、`do_exit`、`do_yield`、`do_kill` 和 B 线的 `do_execve`。B 线 `load_icode` 设置的 `epc`、`sp`、`SPP = 0`，以及 C 线 `kernel_execve` 放到内核栈顶的 `trapframe`，都由 A 线的 `RESTORE_ALL` 和 `sret` 恢复，从而第一次进入 U 态。
+
+#### 最终提示词
+
+A 线按“只读对齐 → `RESTORE_ALL` → `exception_handler` → `syscall` → 编译复核”分 5 步编写四段式提示词，全文见 [prompt.md](./prompt.md) 的 A 线部分。其中第 3 步实现 `exception_handler` 的提示词如下：
+
+````markdown
+[PROMPT]
+任务：在 code/kern/trap/trap.c 中完成 exception_handler 对用户态系统调用与访存异常的处理，并为 trap() 相关部分补充中文注释。
+功能目标：捕获用户态 ecall 并转交 syscall()；区分用户态与内核态访存异常的处理策略。
+修改范围：仅修改 code/kern/trap/trap.c；将 A 线的 lab5 function1 YOUR CODE 替换为 lab5 function1 2412737；不修改 proc.c 等其他文件，也不实现 CAUSE_BREAKPOINT（ebreak）路径。
+验收方式：确认 epc 前移位置在 syscall() 之前，编译 trap.c 无新增警告或错误。
+
+[RELY]
+- 相关宏定义：CAUSE_USER_ECALL、CAUSE_LOAD_ACCESS、CAUSE_STORE_ACCESS 等异常码、PF_EXITING
+- 可调用的已有函数：syscall()、print_trapframe()、panic()
+- 模块约束：本实验由 C 线构造 trapframe 后直接跳 __trapret 启动用户进程，不走 ebreak 路径；panic() 会打印信息并关机。
+
+[GUARANTEE]
+必须修改的函数：void exception_handler(struct trapframe *tf)
+
+[SPECIFICATION]
+Case 1（CAUSE_USER_ECALL）：必须先执行 tf->epc += 4，再调用 syscall()，保证 sys_fork 复制出的子进程 trapframe 不会在返回后重复执行 ecall。
+Case 2（用户态访存异常）：置 current->flags |= PF_EXITING 以终止当前用户进程，不触发内核 panic。
+Case 3（内核态访存异常）：调用 panic() 终止系统。
+````
+
+#### 实现迭代过程
+
+本模块经历了 2 次迭代，过程如下：
+
+---
+
+##### 第一次迭代：先只读对齐，再逐个文件实现
+
+**遇到的问题：**
+
+- 问题 1：手册提到启动第一个用户程序有两种做法，一种是人为触发 `ebreak` 异常，另一种是构造 `trapframe` 后直接跳到 `__trapret`。骨架里没有 `kernel_execve_ret`，如果直接让 AI 实现 `exception_handler`，它可能会顺手在 `CAUSE_BREAKPOINT` 里写一条系统调用路径，和 C 线的实现方式冲突。
+- 问题 2：`pmm.h` 声明了 `print_pgdir()`，但 `pmm.c` 里没有实现。如果 `sys_pgdir` 直接调用它，链接会失败。
+- 问题 3：A 线的三个文件写完时，B、C 两线的 `do_*` 还没有实现，完整链接必然失败，因此需要分清“自己的代码有错”和“依赖还没就绪”。
+
+**问题解决策略：**
+
+- 针对问题 1：第 1 步提示词只读不改，让 AI 先回答“A 线是否采用 `ebreak` 路径”。确认 C 线采用跳 `__trapret` 的方案后，在第 3 步的 `[RELY]` 和修改范围里明确写上“不走 `ebreak` 路径、不实现 `CAUSE_BREAKPOINT` 系统调用分支”。
+- 针对问题 2：在第 4 步的 `[RELY]` 写明 `print_pgdir()` 未实现时 `sys_pgdir` 暂时返回 0，和原版 ucore 的行为一致。
+- 针对问题 3：第 5 步的验收要求明确区分“三个目标文件编译通过”和“链接因 `do_*` 未定义而失败，属于预期”，并要求 AI 如实说明当时还不能做 QEMU/GDB 端到端测试。
+
+**最终结果：**
+
+- ✅ `trapentry.S`、`trap.c`、`syscall.c` 单独编译通过，没有越界修改 B、C 两线的代码
+- ✅ `RESTORE_ALL` 中 `sstatus`、`sepc` 的偏移（256、264）和内核栈顶偏移（288）经 `objdump` 核对正确
+
+---
+
+##### 第二次迭代：三线联调与实机验证
+
+**遇到的问题：**
+
+- 问题 1：拉取 B、C 两线的提交后，用我的 GCC 13.2.0 编译报错 `unrecognized opcode 'fence.i', extension 'zifencei' required`。B 线在写时复制代码中加入了 `fence.i`，新版汇编器把它拆成独立的 `zifencei` 扩展，需要显式启用；B 线的 GCC 8.3.0 没有这个问题。
+- 问题 2：需要确认 A 线依赖的硬件行为确实成立：`sepc` 指向 `ecall` 本身，`sret` 按 `SPP` 返回，返回 U 态时中断使能能恢复。
+
+**问题解决策略：**
+
+- 针对问题 1：在 `Makefile` 中先探测编译器是否接受 `-march=rv64imafdc_zicsr_zifencei`，接受才加上这个选项。这样新旧工具链都能构建，B 线的构建行为不变。
+- 针对问题 2：用双重 GDB 逐步跟踪 QEMU 处理 `ecall` 和 `sret` 的源码，详见下文“分支任务”。实测 `helper_sret` 读到的 `sepc` 是 `0x800104`，即 `ecall` 地址加 4，说明 `exception_handler` 中的 `epc += 4` 生效了。
+
+**最终结果：**
+
+- ✅ `make qemu` 运行默认的 `exit` 用例，输出 `exit pass.` 和 `init check memory pass.`
+- ✅ `make grade` 中与系统调用相关的 `hello`、`exit`、`yield`、`badarg`、`forktest`、`spin` 等用例全部通过（完整结果见第五节）
+- ✅ 双重 GDB 实测的 `trapframe` 内容与 QEMU 内部的 `env` 完全一致
+
+**关键改进点总结：**
+
+1. 用“只读对齐”作为第 1 步，先确定跨线的约定（`ebreak` 还是跳 `__trapret`、`sscratch` 的含义），再让 AI 改代码，避免它按手册的另一种方案自作主张。
+2. 在 `[SPECIFICATION]` 中写明“`epc += 4` 必须在 `syscall()` 之前”，并给出原因（`sys_fork` 会复制 `trapframe`），而不是只写“处理 `ecall`”。
+3. 验收标准把“预期失败”写进提示词，AI 不会为了让链接通过而去补写其他线的 `do_*`。
+
+---
 
 ### 功能模块：B 线——地址空间线
 
@@ -247,7 +370,139 @@ C 线的函数在第一轮提示词下基本一次通过，真正需要迭代的
 
 ### 练习与 Challenge
 
-- 双重 GDB 调试 `ecall` / `sret`（分支任务）由 2412737-罗元伟负责。待补充用户态断点、QEMU 对两条指令的处理过程，以及 TCG 翻译与 Lab2 双重 GDB 调试的联系。
+#### 分支任务：双重 GDB 调试 `ecall` / `sret`
+
+**负责人：** 2412737-罗元伟
+
+##### 1. 调试环境与方法
+
+本次调试用三个终端：
+
+| 终端 | 运行 | 观察对象 |
+|---|---|---|
+| 终端 1 | QEMU 串口 | ucore 的输出 |
+| 终端 2 | `make gdb`（`riscv64-unknown-elf-gdb`） | 被模拟的 RISC-V 软件：用户程序和 ucore 内核 |
+| 终端 3 | 宿主机 x86-64 GDB | `qemu-system-riscv64` 进程本身，也就是“用软件实现的 CPU” |
+
+QEMU 4.1.1 从源码编译，保留了调试符号，终端 3 因此能按源码行设置断点、打印 `CPURISCVState` 中的字段。手册的做法是先 `make debug`，再用 `sudo gdb -p` 附加到 QEMU。本机 `ptrace_scope = 1`，附加需要 `sudo`。重做截图时，我改为在终端 3 中用 `gdb --args qemu-system-riscv64 ... -gdb tcp::端口 -S` 由 GDB 直接启动 QEMU，并用 `-serial` 把串口接到终端 1。两种做法观察到的是同一个 QEMU 进程，区别只在于 GDB 是附加上去的还是作为父进程启动的。
+
+`make debug` 默认用 1234 端口。本机 WSL 使用 mirrored 网络模式，这个端口被 Windows 上的进程占用。我把 `Makefile` 中的端口改为变量 `GDBPORT`（默认仍为 1234），本机统一改用 23456。
+
+调试默认运行的 `exit` 用例。它的第一个系统调用来自 `cprintf`，即 `sys_putc`。核对的关键地址如下（通过 `objdump` 得到）：
+
+| 地址 | 内容 |
+|---|---|
+| `0x800100` | 用户库 `syscall()` 中的 `ecall` |
+| `0x800104` | `ecall` 的下一条指令 `sd a0,28(sp)`，也就是系统调用返回后的位置 |
+| `0xffffffffc0200e9c` | `__alltraps`，即 `stvec` 的值 |
+| `0xffffffffc0200f62` | `__trapret` 中的 `sret` |
+
+##### 2. 在用户态 `ecall` 前停住
+
+`make gdb` 只加载了内核的符号，看不到用户程序。用户程序是以二进制形式链接进内核镜像的，它自己的 ELF 文件还保留在 `obj/__user_exit.out`，用 `add-symbol-file` 加载后，就能在用户地址上设置断点。终端 3 先设好两个条件断点，再让终端 2 继续运行：
+
+![终端 3：设置条件断点后由 GDB 启动 QEMU，首次命中 trans_ecall](./images/lab5-gdb-qemu-breakpoints.png)
+
+断点要加条件，是因为内核自己调用 SBI（例如 `sbi_console_putchar`）用的也是 `ecall`，这同样会经过 `trans_ecall` 和 `riscv_cpu_do_interrupt`，并且 `exception_index` 同样是 8。条件 `pc_next < 0x80000000` 和 `priv == 0` 只放行用户态发起的那一次。
+
+![终端 2：停在用户态 ecall 前，a0 = 30（SYS_putc），a1 = 'I'](./images/lab5-gdb-ecall-user.png)
+
+停下来时，`a0 = 30` 是 `SYS_putc`，`a1 = 'I'` 是 `"I am the parent..."` 的第一个字符。在终端 2 中读取 `sepc` 等 CSR 会报 `remote failure reply '14'`，这是 QEMU 4.1.1 gdbstub 的限制。所以 CSR 的值改到终端 3 的 `env` 里看，或者等进入 `trap()` 后看 `trapframe`。
+
+##### 3. QEMU 处理 `ecall` 的流程
+
+QEMU 的 TCG 分两个阶段处理一条指令：先**翻译**成宿主机代码，再**执行**这段代码。
+
+**翻译阶段：`trans_ecall`。** 调用链是 `tb_find → tb_gen_code → gen_intermediate_code → translator_loop → riscv_tr_translate_insn → decode_opc → decode_insn32(insn=115) → trans_ecall`。其中 115 即 `0x73`，是 `ecall` 的编码。`trans_ecall` 本身并不执行陷入，它调用 `generate_exception(ctx, RISCV_EXCP_U_ECALL)`，往翻译块里写入两件事：“把 `pc` 设为本条指令的地址”和“调用 `helper_raise_exception(8)`”；然后 `exit_tb` 结束这个翻译块。注释写的是 “always generates U-level ECALL, fixed in do_interrupt handler”：翻译时不管当前处于哪个特权级，一律记为 U_ECALL。
+
+![终端 3：trans_ecall 的调用链，pc_next = 0x800100](./images/lab5-gdb-trans-ecall.png)
+
+**执行阶段：`riscv_cpu_do_interrupt`。** 生成的代码运行时调用 `helper_raise_exception`，它进入 `riscv_raise_exception`，写入 `cs->exception_index = 8`，再由 `cpu_loop_exit_restore` 通过 `siglongjmp` 跳回 `cpu_exec` 的主循环，交给 `cpu_handle_exception`，最后调用 `cc->do_interrupt`，即 `riscv_cpu_do_interrupt`（`cpu_helper.c:503`）。这个函数做了四件事：
+
+| 步骤 | 源码位置 | 实测值 | 含义 |
+|---|---|---|---|
+| ① 修正 cause | 第 545 行 `cause = ecall_cause_map[env->priv]` | `priv = 0`，`cause` 前后都是 8 | 按当前特权级查表；U 态得 8，S 态得 9 |
+| ② 判断交给哪一级 | 第 552 行 `(deleg >> cause) & 1` | `medeleg = 0xb109`，第 8 位为 1、第 9 位为 0 | 用户 `ecall` 委托给 S 态，由 ucore 处理；内核的 SBI `ecall` 交给 M 态，由 OpenSBI 处理 |
+| ③ 写 CSR，改 `mstatus` | 第 556–565 行 | `scause = 0x8`，`sepc = 0x800100`，`stval = 0`，`pc = stvec = 0xffffffffc0200e9c` | `SPIE ← SIE`，`SPP ← priv`，`SIE ← 0`；`sepc` 是 `ecall` 自身的地址 |
+| ④ 切换特权级 | 第 566 行 `riscv_cpu_set_mode(env, PRV_S)` | `priv` 由 0 变为 1 | 进入 S 态 |
+
+![终端 3：do_interrupt 中 cause 修正与委托判断](./images/lab5-gdb-do-interrupt-1.png)
+
+![终端 3：do_interrupt 写入 scause、sepc、pc 后切到 S 态](./images/lab5-gdb-do-interrupt-2.png)
+
+`mstatus`（S 态看到的 `sstatus` 是它的子集）在陷入前后的变化：
+
+| 位 | 含义 | 陷入前 `0x8000000000046002` | 陷入后 `0x8000000000046020` |
+|---|---|---|---|
+| bit 1 `SIE` | S 态中断使能 | 1 | 0，关中断 |
+| bit 5 `SPIE` | 陷入前的 `SIE` | 0 | 1，保存了原来的 `SIE` |
+| bit 8 `SPP` | 陷入前的特权级 | 0 | 0，表示来自 U 态 |
+| bit 18 `SUM` | S 态可访问用户页 | 1 | 1，由 ucore 设置 |
+
+QEMU 处理完后，终端 2 停在 `trap()`。此时 `trapframe` 中的值是 `SAVE_ALL` 用 `csrr` 从 CSR 中读出保存的，和终端 3 看到的 `env` 完全一致：`status = 0x8000000000046020`，`epc = 0x800100`，`cause = 0x8`，`a0 = 0x1e`。
+
+![终端 2：trap() 中 trapframe 的内容与 QEMU 内部状态一致](./images/lab5-gdb-trap-tf.png)
+
+##### 4. QEMU 处理 `sret` 的流程
+
+`sys_putc` 处理完后，控制流沿 `trap()` → `__trapret` → `RESTORE_ALL` → `sret` 返回。时钟中断返回 S 态时也会经过同一条 `sret`，而终端 2 读不到 `sstatus`，没法用 `SPP` 区分。`RESTORE_ALL` 的最后一步恢复 `sp`：返回 U 态时 `sp` 是用户栈地址（小于 `0x80000000`），返回 S 态时是内核栈地址。所以断点条件写成 `$sp < 0x80000000`。此时 `a0 = 0`，是 `sys_putc` 的返回值。在这里，按手册要求删掉了终端 3 中 `ecall` 相关的断点，换成 `sret` 相关的断点。
+
+![终端 2：停在返回 U 态的 sret 前，sp 已恢复为用户栈](./images/lab5-gdb-sret-stop.png)
+
+**翻译阶段：`trans_sret`。** `trans_sret`（`trans_privileged.inc.c:43`）先把 `pc` 设为当前指令地址，再生成 `gen_helper_sret(cpu_pc, cpu_env, cpu_pc)`，把 `helper_sret` 的返回值直接写进 `pc`，然后 `exit_tb`。翻译时 `pc_next = 0xffffffffc0200f62`，正是 `sret` 的地址。
+
+![终端 3：trans_sret 翻译 sret 指令](./images/lab5-gdb-trans-sret.png)
+
+**执行阶段：`helper_sret`（`op_helper.c:74`）。** 调用栈的上一层是 `code_gen_buffer`，也就是 TCG 生成的宿主机代码，说明此时已经进入执行阶段：
+
+| 源码位置 | 实测值 | 含义 |
+|---|---|---|
+| 第 76 行 | `priv = 1` | `sret` 只能在 S 态及以上执行，否则抛非法指令异常 |
+| 第 80 行 `retpc = env->sepc` | `sepc = 0x800104` | 返回地址；正是 `exception_handler` 中 `epc += 4` 的结果 |
+| 第 85–86 行 | `TSR = 0` | `mstatus.TSR = 1` 时 S 态执行 `sret` 是非法的 |
+| 第 91 行 `prev_priv = SPP` | `prev_priv = 0` | 从 `SPP` 取出要返回的特权级，即 U 态 |
+| 第 92–97 行 | `mstatus` 由 `…46020` 变为 `…46002` | `SIE ← SPIE`（恢复为 1），`SPIE ← 0`，`SPP ← U` |
+| 第 98 行 `riscv_cpu_set_mode` | `priv` 由 1 变为 0 | 回到 U 态 |
+| 第 101 行 `return retpc` | `0x800104` | 由翻译阶段生成的代码写入 `pc` |
+
+![终端 3：helper_sret 恢复特权级与中断使能，返回 0x800104](./images/lab5-gdb-helper-sret.png)
+
+![终端 2：回到用户态 0x800104，a0 = 0](./images/lab5-gdb-back-to-user.png)
+
+删除所有断点后继续运行，`exit` 用例正常结束：
+
+![终端 1：调试结束后程序继续运行并通过](./images/lab5-gdb-serial.png)
+
+##### 5. TCG Translation 与 Lab2 双重 GDB 调试的联系
+
+QEMU 不是逐条解释执行客体指令的。TCG 以翻译块（TB）为单位，把一段 RISC-V 指令翻译成宿主机 x86-64 代码，放进 `code_gen_buffer` 缓存，以后再执行到这段代码时直接运行缓存中的结果。所以：
+
+- `trans_*` 只在翻译时运行一次，`helper_*` 和 `riscv_cpu_do_interrupt` 每次执行都会运行。用脚本运行、不在客体中设置断点时，`helper_sret` 命中之前 `trans_sret` 没有命中，因为 `__trapret` 所在的翻译块在启动阶段就已经翻译并缓存了；而 `helper_sret` 每次都命中。重做截图时 `trans_sret` 命中了，原因是终端 2 在 `sret` 的地址上设置过断点。QEMU 的 gdbstub 插入或删除断点时，会调用 `breakpoint_invalidate()`（`exec.c:1051`），作废包含这个地址的翻译块，迫使它重新翻译。
+- `ecall` 和 `sret` 会改变控制流和特权级，所以 `trans_ecall`、`trans_sret` 都调用 `exit_tb` 结束当前翻译块，不与后续的块链接（源码注释为 “no chaining”）。
+- Lab2 的双重 GDB 调试跟踪的是 `get_physical_address` 的页表遍历，它发生在执行阶段访存的慢路径上，只有软件 TLB 未命中时才会进入。这和“翻译块命中缓存就不再进入 `trans_*`”是同一种思路：把昂贵的工作（翻译指令、遍历页表）的结果缓存起来，后面直接复用。两者也有交集：`riscv_cpu_set_mode` 中注释写着 “tlb_flush is unnecessary as mode is contained in mmu_idx”，QEMU 的软件 TLB 按 `mmu_idx` 分组，而 `mmu_idx` 包含特权级，所以 `ecall` 和 `sret` 切换特权级时不需要刷新 TLB。
+
+##### 6. 调试中有趣的细节
+
+1. **同一条 `ecall`，落到哪一层由委托位决定。** 用户程序的 `ecall` 和内核调用 SBI 的 `ecall` 在翻译阶段完全相同，都记为 U_ECALL。到了 `do_interrupt` 中才按特权级修正为 8 或 9，再按 `medeleg` 的对应位分别交给 ucore 或 OpenSBI。
+2. **GDB 的单步跨过了整个系统调用。** 一开始我在 `ecall` 上执行 `si`，以为会停在 `__alltraps`，结果直接停在 `0x800104`，整个系统调用一次跑完了。在 `sret` 上执行 `si` 更离谱：程序停在了紧挨着 `sret` 的 `forkrets`，而那是之后 `fork` 出的子进程第一次运行时才会执行到的地方。原因是 RISC-V 版 GDB 用软件实现单步：在它预测的下一条指令（`pc + 4`）上放一个临时断点，而 `ecall` 和 `sret` 实际跳到了别处。所以最终流程改为在目的地址上设置断点，再执行 `c`。
+3. **QEMU 4.1.1 中 `sret` 把 `SPIE` 置 0。** `helper_sret` 第 96 行写的是 `SPIE ← 0`，而特权级规范规定执行 `sret` 后 `SPIE` 置 1。这次实验中 `SPIE` 在下一次陷入时会被重新写入，所以不影响结果。
+4. **`sepc` 不会自动加 4。** 实测 `do_interrupt` 写入的 `sepc` 是 `0x800100`，`helper_sret` 读到的是 `0x800104`，中间的差值完全来自内核 `exception_handler` 中的 `epc += 4`。硬件只负责记录“哪条指令陷入了”，跳过这条指令是软件的责任。
+5. **防止时钟中断抢先进入 `trap()`。** 终端 3 的 GDB 让 QEMU 进程停下时，QEMU 并不知道自己被暂停了，虚拟时钟可能仍在随宿主机时间前进。恢复运行后，第一个进入 `trap()` 的有可能是时钟中断，而不是系统调用。所以终端 2 的断点写成 `b trap if tf->cause == 8`，只停在系统调用上。
+6. **同一地址的指令可能被翻译多次。** 在一次运行中，`trans_ecall` 对同一个 `pc = 0x800100` 先后命中了两次，两次的翻译块缓冲区地址不同，说明前一个翻译块在执行前被作废并重新翻译了。之后我在 `tb_phys_invalidate` 上加断点复查，这个现象没有再出现，具体原因没有确认。
+
+##### 7. 借助大模型解决的问题
+
+我在调试中主要使用 Claude Code（Claude Opus 5.5），全部提问和回答的要点记录在 [prompt.md](./prompt.md) 的“分支任务”部分。几个关键的情景如下：
+
+| 情景 | 我的思路 | 和大模型的交互 |
+|---|---|---|
+| `make debug` 报 `Failed to find an available port` | 以为是上一次的 QEMU 没有关掉 | 大模型先查了 WSL 内的监听端口，没有找到占用者，再用 Windows 的 `netstat` 找到 `services.exe` 占用着 1234。它进一步发现本机的 TCP 动态端口范围被改成了 1024–15000，WinNAT 每次开机都会从这个范围里随机保留端口段。在 mirrored 模式下，这些端口 WSL 里也绑不上，所以“每次被占的端口都不一样”。最后把端口做成 `GDBPORT` 变量，固定使用动态范围之外的 23456。 |
+| `make debug` 没有任何输出，以为卡死了 | — | 大模型确认 QEMU 进程存在并且在监听端口，解释这是 `-S` 让 CPU 暂停、等待 GDB 连接的正常现象。 |
+| 不知道“重点看这几件事”具体在哪里看 | 希望能对照源码行和变量看 | 我让大模型改进调试文档。它先用脚本跑了一遍双重调试，把每个观察点落实到“源码第几行、打什么命令、实测值是多少”。在这个过程中它也纠正了自己最初流程中的三处错误：在 `ecall`/`sret` 上用 `si`；在终端 2 里读 `sstatus`；以及误以为 `sret` 后 `SPIE ← 1`。 |
+| 按旧流程走到一半，不想重跑 | 担心之前的断点会影响后面的步骤 | 大模型先让我用 `p cs->exception_index` 等命令确认停住的是哪一次陷入。发现那是无条件断点停到的其他陷入，就换成条件断点，再接着新流程往下做。 |
+| `p/x ctx->base.pc_next` 报 `No symbol "ctx"` | 怀疑调试信息有问题 | 大模型解释 `ctx` 是 `trans_ecall` 的参数，当时停在 `riscv_cpu_do_interrupt`，那个函数里没有这个变量。 |
+| 在 `trans_ecall` 处按 `c` 之后没有输入提示符 | — | 原因是之前执行 `delete` 时把 `do_interrupt` 的断点也删了，这次 `ecall` 已经执行过去。补上断点后抓下一次系统调用即可，按 `Ctrl+C` 可以随时拿回提示符。 |
+| `Ctrl+A X` 退不出 QEMU | — | 当时终端 3 的 GDB 已退出，QEMU 仍在运行。大模型结束了 QEMU 进程，并说明了几种常见原因：按键顺序不对、VS Code 拦截了 `Ctrl+A`，或者 QEMU 被终端 3 暂停而无法响应键盘。 |
 
 #### Challenge 第 1 题：写时复制
 
@@ -306,6 +561,13 @@ make qemu
 | QEMU 对非叶页表项的检查不通过 | 清除非叶页表项的 `PTE_U`，同步其自检 |
 | 评分脚本的 QEMU 停止方式、Best-Fit 名称匹配不一致 | 在临时副本中适配 |
 
+A 线用 GCC 13.2.0 复验时，遇到下面两个问题，处理已提交到仓库：
+
+| 现象 | 处理 |
+|---|---|
+| `vmm.c` 中的 `fence.i` 报 `extension 'zifencei' required` | `Makefile` 先探测编译器是否接受 `-march=rv64imafdc_zicsr_zifencei`，接受才加上；旧版工具链探测失败时不加，行为不变 |
+| `make debug` 的 1234 端口被 Windows 进程占用（WSL mirrored 网络） | `Makefile` 增加 `GDBPORT ?= 1234`，`debug`、`gdb` 两个目标都使用它，可用 `make debug GDBPORT=23456` 或环境变量覆盖 |
+
 ### 测试结果
 
 | 检查 | 实测结果 |
@@ -313,15 +575,32 @@ make qemu
 | `hello`、默认 `exit`、`yield`、`badarg`、`spin` | 通过，覆盖用户态启动、退出回收、让出 CPU、非法等待参数和终止自旋进程 |
 | `waitkill` | 首次运行在 12 秒截止时只打印 `kill parent ok.`；延长运行窗口后约 12.2 秒通过，依次输出 `kill parent ok.`、`kill child1 ok.` 和内存检查通过消息 |
 | `forktest`、`forktree`（内存检查修正后） | 分别覆盖 32 个孩子和 31 个树节点，全部回收，并打印 `init check memory pass.` |
-| 完整 `make grade` | 适配副本由 `116/130` 提升到 `123/130`，13 个用例中 12 个通过 |
+| 完整 `make grade`（C 线，GCC 15.1.0） | 适配副本由 `116/130` 提升到 `123/130`，13 个用例中 12 个通过 |
+| 完整 `make grade`（B 线，GCC 8.3.0，加入 COW 并修正评分脚本后） | `130/130`，13 个用例全部通过 |
+| 完整 `make grade`（A 线复验，GCC 13.2.0，仓库当前代码） | `123/130`，只有 `divzero` 未通过 |
+| 默认 `exit` 用例下的双重 GDB 调试 | 用户态 `ecall` → S 态 `trap()` → `sret` 回到 `0x800104` 的完整往返均与预期一致，详见第四节“分支任务” |
 
 ### 未通过项：`divzero`
 
 `divzero` 用 C 表达式 `1 / zero` 测试除零。在本次构建的 `main` 反汇编中没有看到除法指令，串口实际输出 `value is 0.`，而评分脚本期望 `value is -1.`。这说明扣分来自测试程序本身的编译结果，而非进程管理代码：用例结束后用户进程仍被正常回收，也打印了内存检查通过消息。曾讨论过改用显式 `divw` 的测试方案，但没有写进仓库，这里保留实测分数。
 
+三条线用三个版本的编译器构建同一份代码，`divzero` 的结果分成两种：B 线用 GCC 8.3.0 构建时通过；C 线用 GCC 15.1.0、A 线用 GCC 13.2.0 构建时都只在这一项扣 7 分，其余 12 个用例全部通过。这进一步说明，这项差异来自编译器对除零表达式的处理，与内核代码无关。
+
 **测试截图：**
 
-（待补充：`make qemu`（C 线用例）和 `make grade` 的截图，保存到 `report/images/` 后用相对路径引用，格式为 `![说明](./images/文件名.png)`。）
+默认 `exit` 用例的 `make qemu` 输出：
+
+![make qemu：exit 用例通过，内存检查通过](./images/lab5-qemu.png)
+
+B 线环境（GCC 8.3.0）下的 `make grade`：
+
+![make grade：130/130](./images/lab5-grade.png)
+
+A 线环境（GCC 13.2.0）下复验的 `make grade`：
+
+![make grade：123/130，仅 divzero 未通过](./images/lab5-grade-gcc13.png)
+
+双重 GDB 调试的截图见第四节“分支任务：双重 GDB 调试 `ecall` / `sret`”。
 
 ---
 
@@ -333,6 +612,10 @@ make qemu
 
    | 本实验的知识点 | OS 原理中的对应 | 含义、关系与差异 |
    |---|---|---|
+   | `ecall` / `sret` 与 `sstatus` 的 `SPP`、`SPIE`、`SIE` | 特权级、陷入与返回 | 原理讲“用户态通过陷入进入内核，内核用特权指令返回”；实验中这一过程完全由几个状态位保存和恢复：陷入时硬件记下来源特权级（`SPP`）和原中断使能（`SPIE`），并关中断；`sret` 按这两位恢复。ucore 第一次进入 U 态，就是人为构造 `SPP = 0` 的现场，再执行 `sret` |
+   | `sscratch` 换栈与 `trapframe` | 用户栈与内核栈分离、现场保护 | 原理只说每个进程有内核栈；实验中由软件约定 `sscratch` 在 U 态保存内核栈顶、在 S 态为 0，一条 `csrrw` 既完成换栈，又判断出陷入来自哪个特权级 |
+   | `medeleg` 异常委托 | 中断/异常的分级处理 | 原理一般只区分用户态和内核态；RISC-V 还有 M 态，同一条 `ecall` 由委托位决定交给 S 态的 ucore 还是 M 态的 OpenSBI，本实验中两种情况同时存在 |
+   | 系统调用号、分发表与 `user_mem_check` | 系统调用接口与参数检查 | 原理强调内核不能信任用户传入的参数；实验中调用号要做越界检查，用户指针要核对是否落在有相应权限的 VMA 中，否则返回 `-E_INVAL`，而不是 `panic` |
    | `PROC_RUNNABLE`、`PROC_SLEEPING`、`PROC_ZOMBIE` | 进程的就绪、阻塞、终止状态 | 原理上的状态模型在实验里由具体的状态位实现；实验把“终止”拆成僵尸态，退出码保存到父进程回收为止，退出者因此可以先离开自己的内核栈 |
    | `do_exit` / `do_wait`、孤儿转挂 `initproc` | 进程终止与父子同步 | 原理只说父进程可以等待子进程；实验要求退出与回收严格配对，并保证不留下无人管理的进程 |
    | 关中断临界区（`local_intr_save`） | 临界区与互斥 | 单核下关中断即可保证“查找孩子”和“登记睡眠”不被打断，避免漏掉唤醒；多核需要锁，这是与原理的差别 |
@@ -345,6 +628,8 @@ make qemu
    - 按需调页：页面在被访问触发缺页异常时才调入内存，下个实验才涉及。
    - 多核调度与同步：本实验为单核，没有进程在不同 CPU 之间迁移，也不需要自旋锁。
    - 文件描述符的继承：`fork` 时子进程继承父进程打开的文件，本实验尚无文件系统。
+   - 信号机制：真实系统在返回用户态前递送信号。本实验只在 `trap()` 返回前检查 `PF_EXITING` 和 `need_resched`，没有通用的信号递送和用户态信号处理函数。
+   - 快速系统调用与 vDSO：真实系统会把 `getpid`、取时间这类调用放到用户态完成，避免陷入的开销。本实验的每个系统调用都要完整走一遍 `ecall`、`trap`、`sret`。
 
 ### AI 协作开发的经验
 
@@ -352,6 +637,9 @@ make qemu
 2. 测试失败时先保留断言、用插桩定位，再改提示词。`init_main` 内存检查的失败说明，让 AI 放宽检查只会掩盖问题，应该先查明差额的来源。
 3. 要求 AI 做反向验证（故意制造泄漏看检查是否报错），比单纯看“测试通过”更可靠。
 4. 环境问题和代码问题要分开记录。本次 GCC、QEMU 的适配都放在临时副本里，仓库中只保留属于本人负责范围的代码。
-5. B 线把失败后的状态也写进规格。例如复制失败后子页表和 VMA 链表应恢复为空，父进程的映射和引用数应与复制前一致。用分配失败点逐层核对这些状态，比只要求函数返回一个正确的错误码更容易定位漏掉的回收。
+5. A 线的第 1 步提示词只读不改，先让 AI 回答跨线约定（`ebreak` 还是跳 `__trapret`、`sscratch` 的含义），再逐个文件实现。约定一旦写进 `[RELY]`，AI 就不会按手册中的另一种方案自作主张。
+6. 调试时，大模型给出的流程也要实际跑一遍。最初的流程中有三处靠推测写成的错误：在 `ecall` 上用 `si`、读取 `sstatus`、`sret` 后 `SPIE ← 1`。让 AI 用脚本把每一步实际跑出来，再把实测值写进文档，后面照着做就没有再出错。
+7. 遇到环境问题时，先让 AI 找到占用者和原因，再决定怎么改。端口冲突一开始看像是 QEMU 残留，实际原因是 Windows 动态端口范围被改小、端口被随机保留。找到原因后，只要换一个动态范围之外的端口就能一劳永逸。
+8. B 线把失败后的状态也写进规格。例如复制失败后子页表和 VMA 链表应恢复为空，父进程的映射和引用数应与复制前一致。用分配失败点逐层核对这些状态，比只要求函数返回一个正确的错误码更容易定位漏掉的回收。
 
 ---
