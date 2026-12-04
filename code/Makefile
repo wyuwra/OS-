@@ -1,4 +1,4 @@
-PROJ	:= lab5
+PROJ	:= lab6
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)
 SLASH	:= /
@@ -261,17 +261,16 @@ TOUCH_FILES		:= kern/process/proc.c
 
 MAKEOPTS		:= --quiet --no-print-directory
 
-GRADE_TMP	:= /tmp/lab5_grade
+GRADE_TMP	:= /tmp/lab6_grade
 
 grade:
 	$(V)$(MAKE) $(MAKEOPTS) clean
-	$(V)set -e; \
-	grade_tmp=$$(mktemp -d "$(GRADE_TMP).XXXXXX"); \
-	echo "Grade workspace: $$grade_tmp"; \
-	tar -C . --exclude=.git --exclude=.vscode --exclude=vcs -cf - . | tar -C "$$grade_tmp" -xf -; \
-	python3 tools/inject.py "$$grade_tmp"; \
-	(cd "$$grade_tmp" && $(SH) tools/grade.sh); \
-	$(RM) -r -- "$$grade_tmp"
+	$(V)$(RM) -rf $(GRADE_TMP)
+	$(V)$(MKDIR) $(GRADE_TMP)
+	$(V)tar -C . --exclude=.git --exclude=.vscode --exclude=vcs -cf - . | tar -C $(GRADE_TMP) -xf -
+	$(V)python3 tools/inject.py $(GRADE_TMP)
+	$(V)cd $(GRADE_TMP) && $(SH) tools/grade.sh
+	$(V)$(RM) -rf $(GRADE_TMP)
 
 touch:
 	$(V)$(foreach f,$(TOUCH_FILES),$(TOUCH) $(f))

@@ -2,7 +2,64 @@
 #include <sync.h>
 #include <proc.h>
 #include <sched.h>
+#include <stdio.h>
 #include <assert.h>
+#include <default_sched.h>
+
+// the list of timer
+static list_entry_t timer_list;
+
+static struct sched_class *sched_class;
+
+static struct run_queue *rq;
+
+static inline void
+sched_class_enqueue(struct proc_struct *proc)
+{
+    if (proc != idleproc)
+    {
+        sched_class->enqueue(rq, proc);
+    }
+}
+
+static inline void
+sched_class_dequeue(struct proc_struct *proc)
+{
+    sched_class->dequeue(rq, proc);
+}
+
+static inline struct proc_struct *
+sched_class_pick_next(void)
+{
+    return sched_class->pick_next(rq);
+}
+
+void sched_class_proc_tick(struct proc_struct *proc)
+{
+    if (proc != idleproc)
+    {
+        sched_class->proc_tick(rq, proc);
+    }
+    else
+    {
+        proc->need_resched = 1;
+    }
+}
+
+static struct run_queue __rq;
+
+void sched_init(void)
+{
+    list_init(&timer_list);
+
+    sched_class = &default_sched_class;
+
+    rq = &__rq;
+    rq->max_time_slice = MAX_TIME_SLICE;
+    sched_class->init(rq);
+
+    cprintf("sched class: %s\n", sched_class->name);
+}
 
 void wakeup_proc(struct proc_struct *proc)
 {
@@ -14,6 +71,10 @@ void wakeup_proc(struct proc_struct *proc)
         {
             proc->state = PROC_RUNNABLE;
             proc->wait_state = 0;
+            if (proc != current)
+            {
+                sched_class_enqueue(proc);
+            }
         }
         else
         {
@@ -23,46 +84,4 @@ void wakeup_proc(struct proc_struct *proc)
     local_intr_restore(intr_flag);
 }
 
-//LAB4 function3 2412737
-// schedule - 从 proc_list 中选出下一个 PROC_RUNNABLE 线程并切换过去（FIFO/轮转）
-void
-schedule(void)
-{
-    bool intr_flag;
-    list_entry_t *le, *last;
-    struct proc_struct *next = NULL;
-    // 选择与切换期间关中断，避免链表遍历、current 与现场切换被打断。
-    local_intr_save(intr_flag);
-    {
-        // 当前线程已响应本次调度请求。
-        current->need_resched = 0;
-        // idleproc 不在 proc_list 中：从链表头开始找；
-        // 其他线程从自身的下一个节点开始找，实现轮转，避免总是选中同一线程。
-        last = (current == idleproc) ? &proc_list : &(current->list_link);
-        le = last;
-        do
-        {
-            // 跳过链表头哨兵节点，它不属于任何 proc_struct。
-            if ((le = list_next(le)) != &proc_list)
-            {
-                next = le2proc(le, list_link);
-                if (next->state == PROC_RUNNABLE)
-                {
-                    break;
-                }
-            }
-        } while (le != last);
-        // 绕完一圈仍没有就绪线程时，退回 idleproc 保底。
-        if (next == NULL || next->state != PROC_RUNNABLE)
-        {
-            next = idleproc;
-        }
-        // runs 统计线程被调度选中的次数。
-        next->runs++;
-        if (next != current)
-        {
-            proc_run(next);
-        }
-    }
-    local_intr_restore(intr_flag);
-}
+//lab4 请补充你在lab4中的代码

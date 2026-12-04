@@ -152,23 +152,17 @@ void insert_vma_struct(struct mm_struct *mm, struct vma_struct *vma)
     mm->map_count++;
 }
 
-static void free_vmas(struct mm_struct *mm)
+// mm_destroy - free mm and mm internal fields
+void mm_destroy(struct mm_struct *mm)
 {
+    assert(mm_count(mm) == 0);
+
     list_entry_t *list = &(mm->mmap_list), *le;
     while ((le = list_next(list)) != list)
     {
         list_del(le);
         kfree(le2vma(le, list_link)); // kfree vma
     }
-    mm->mmap_cache = NULL;
-    mm->map_count = 0;
-}
-
-// mm_destroy - free mm and mm internal fields
-void mm_destroy(struct mm_struct *mm)
-{
-    assert(mm_count(mm) == 0);
-    free_vmas(mm);
     kfree(mm); // kfree mm
     mm = NULL;
 }
@@ -208,76 +202,7 @@ out:
     return ret;
 }
 
-// 所有子映射建立后才撤销写权限。fork 分配失败时，父页表仍保持原样。
-static void cow_protect_mappings(struct mm_struct *to, struct mm_struct *from)
-{
-    list_entry_t *list = &to->mmap_list;
-    for (list_entry_t *le = list_next(list); le != list; le = list_next(le))
-    {
-        struct vma_struct *vma = le2vma(le, list_link);
-        for (uintptr_t va = vma->vm_start; va < vma->vm_end;)
-        {
-            pte_t *child_pte = get_pte(to->pgdir, va, 0);
-            if (child_pte == NULL)
-            {
-                va = ROUNDDOWN(va + PTSIZE, PTSIZE);
-                continue;
-            }
-            const pte_t writable_user = PTE_V | PTE_U | PTE_W;
-            if ((*child_pte & writable_user) == writable_user)
-            {
-                pte_t *parent_pte = get_pte(from->pgdir, va, 0);
-                *parent_pte = (*parent_pte & ~PTE_W) | PTE_COW;
-                *child_pte = (*child_pte & ~PTE_W) | PTE_COW;
-            }
-            va += PGSIZE;
-        }
-    }
-    // 父进程的 TLB 里可能仍缓存着 fork 前的可写翻译。
-    flush_tlb();
-}
-
-//lab5 function3 2412832
-// 调用者持有 from 的 mm_lock，to 是已分配独立根页表的新地址空间。
-int dup_mmap(struct mm_struct *to, struct mm_struct *from)
-{
-    if (to == NULL || from == NULL || to->pgdir == NULL || from->pgdir == NULL ||
-        to->pgdir == from->pgdir || mm_count(to) != 0 || !list_empty(&to->mmap_list))
-    {
-        return -E_INVAL;
-    }
-
-    int ret;
-    list_entry_t *list = &from->mmap_list;
-    // 从高地址往低地址复制，每次从链表头插入，最终仍按地址递增排列。
-    for (list_entry_t *le = list_prev(list); le != list; le = list_prev(le))
-    {
-        struct vma_struct *src = le2vma(le, list_link);
-        struct vma_struct *dst = vma_create(src->vm_start, src->vm_end, src->vm_flags);
-        if (dst == NULL)
-        {
-            ret = -E_NO_MEM;
-            goto failed;
-        }
-
-        // 先建立共享映射，空洞和栈保护页继续保持未映射。
-        ret = copy_range(to->pgdir, from->pgdir, src->vm_start, src->vm_end, 1);
-        if (ret != 0)
-        {
-            kfree(dst);
-            goto failed;
-        }
-        insert_vma_struct(to, dst);
-    }
-    cow_protect_mappings(to, from);
-    return 0;
-
-failed:
-    // 当前区间由 copy_range 回滚，这里清理此前已复制成功的区间。
-    exit_mmap(to);
-    free_vmas(to);
-    return ret;
-}
+//lab5  请补充你在lab5中的代码
 
 void exit_mmap(struct mm_struct *mm)
 {
@@ -296,60 +221,6 @@ void exit_mmap(struct mm_struct *mm)
     }
 }
 
-// 持有 mm_lock，且 ptep 已确认是有效的用户 COW 页表项。
-static int cow_make_writable(pde_t *pgdir, uintptr_t va, pte_t *ptep)
-{
-    struct Page *old = pte2page(*ptep);
-    if (page_ref(old) == 1)
-    {
-        // 其他映射已解除，保留现有物理页并恢复写权限。
-        *ptep = (*ptep & ~PTE_COW) | PTE_W;
-        tlb_invalidate(pgdir, va);
-        return 0;
-    }
-
-    struct Page *page = alloc_page();
-    if (page == NULL)
-    {
-        return -E_NO_MEM;
-    }
-    memcpy(page2kva(page), page2kva(old), PGSIZE);
-    uint32_t perm = (*ptep & PTE_USER) | PTE_W;
-    int ret = page_insert(pgdir, page, va, perm);
-    if (ret != 0)
-    {
-        free_page(page);
-    }
-    else if (perm & PTE_X)
-    {
-        asm volatile("fence.i" ::: "memory");
-    }
-    return ret;
-}
-
-int cow_handle_store_fault(struct mm_struct *mm, uintptr_t addr)
-{
-    if (mm == NULL)
-    {
-        return -E_INVAL;
-    }
-
-    int ret = -E_INVAL;
-    lock_mm(mm);
-    if (user_mem_check(mm, addr, 1, 1))
-    {
-        uintptr_t va = ROUNDDOWN(addr, PGSIZE);
-        pte_t *ptep = get_pte(mm->pgdir, va, 0);
-        const pte_t required = PTE_V | PTE_U | PTE_R | PTE_COW;
-        if (ptep != NULL && (*ptep & (required | PTE_W)) == required)
-        {
-            ret = cow_make_writable(mm->pgdir, va, ptep);
-        }
-    }
-    unlock_mm(mm);
-    return ret;
-}
-
 bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len, bool writable)
 {
     if (!user_mem_check(mm, (uintptr_t)src, len, writable))
@@ -362,36 +233,12 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
 
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    uintptr_t start = (uintptr_t)dst;
-    bool copied = 0;
-    lock_mm(mm);
-    if (!user_mem_check(mm, start, len, 1))
+    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
     {
-        goto out;
-    }
-    if (mm != NULL)
-    {
-        // 内核向用户写回数据前，逐页处理可能存在的 COW 映射。
-        for (uintptr_t va = ROUNDDOWN(start, PGSIZE); va < start + len; va += PGSIZE)
-        {
-            pte_t *ptep = get_pte(mm->pgdir, va, 0);
-            const pte_t required = PTE_V | PTE_U | PTE_R;
-            if (ptep == NULL || (*ptep & required) != required)
-            {
-                goto out;
-            }
-            if (!(*ptep & PTE_W) &&
-                (!(*ptep & PTE_COW) || cow_make_writable(mm->pgdir, va, ptep) != 0))
-            {
-                goto out;
-            }
-        }
+        return 0;
     }
     memcpy(dst, src, len);
-    copied = 1;
-out:
-    unlock_mm(mm);
-    return copied;
+    return 1;
 }
 
 // vmm_init - initialize virtual memory management
