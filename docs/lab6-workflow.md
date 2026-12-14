@@ -39,12 +39,13 @@
 
 ### RR 调度类（`//lab6 function2`）
 
-- [ ] `RR_init`：初始化 `run_list`，`proc_num = 0`
-- [ ] `RR_enqueue`：加入队尾（`list_add_before`），按约定重置时间片，设置 `rq`，`proc_num++`，防止重复入队
-- [ ] `RR_dequeue`：断言进程在本队列中，`list_del_init`，`proc_num--`
-- [ ] `RR_pick_next`：返回队首进程，空队列返回 `NULL`
-- [ ] `RR_proc_tick`：消耗时间片，耗尽时置 `need_resched`
-- [ ] 定义 `default_sched_class`，接入五个接口
+- [x] `RR_init`：初始化 `run_list`，`proc_num = 0`
+- [x] `RR_enqueue`：加入队尾（`list_add_before`），按约定重置时间片，设置 `rq`，`proc_num++`，防止重复入队
+- [x] `RR_dequeue`：断言进程在本队列中，`list_del_init`，`proc_num--`
+- [x] `RR_pick_next`：返回队首进程，空队列返回 `NULL`
+- [x] `RR_proc_tick`：消耗时间片，耗尽时置 `need_resched`
+- [x] 定义 `default_sched_class`，接入五个接口
+  - 2026-12-14 自测：注入评分测试输出 `[Test RR Scheduler] PASS`；`make qemu` 运行 `priority`，5 个子进程 `acc` 接近、`sched result: 1 1 1 1 1`、全部正常退出。`RR_init` 在 `max_time_slice` 未设置时补为 `MAX_TIME_SLICE`（评分测试清零 `run_queue` 后直接调用 `init` 并断言该值）
 
 ### 联调验证
 
@@ -96,6 +97,7 @@
 - [ ] `proc_stride_comp_f`：按溢出安全的方式比较 stride
 - [ ] `stride_init`：初始化 `run_list`，`lab6_run_pool = NULL`，`proc_num = 0`
 - [ ] `stride_enqueue`：`skew_heap_insert` 插入斜堆，重置时间片，设置 `rq`，`proc_num++`
+  - 注意：评分的 Stride 测试只对模拟进程调用了 `skew_heap_init`，没有 `list_init(&run_link)`（`run_link` 为全 0）。若在此用 `list_empty(&run_link)` 断言防重复入队会失败；可改为检查 `proc->rq`，或不在 Stride 中维护 `run_list`
 - [ ] `stride_dequeue`：`skew_heap_remove`，`proc_num--`
 - [ ] `stride_pick_next`：取堆顶，空返回 `NULL`，按 `BIG_STRIDE / priority` 累加 stride（priority 为 0 时按 1，防御性处理）
 - [ ] `stride_proc_tick`：与 RR 相同的时间片逻辑
@@ -116,7 +118,7 @@
 按顺序推进，每个里程碑三人都要在场验证。
 
 - [ ] M0：前序代码已由 Claude 补齐并通过编译（lab6 函数未实现前无法完整运行），三人拉取后各自确认 `make` 通过
-  - 2026-12-14 现状：前序代码已补齐（`315592f`），各文件编译通过；链接报 `undefined reference to default_sched_class`，需等 A 定义 RR 调度类后才能完整 `make`
+  - 2026-12-14 现状：前序代码已补齐（`315592f`），各文件编译通过；链接报 `undefined reference to default_sched_class`，需等 A 定义 RR 调度类后才能完整 `make`；RR 已于 2026-12-14 完成，现可完整 `make`，待 B、C 拉取后各自确认
 - [ ] M1：`alloc_proc` 与 `interrupt_handler` 更新完成，RR 接入，`make qemu` 能看到进程交替运行，`make grade` 在 RR 下通过（A 的 `alloc_proc`、`interrupt_handler`、`RR_*` 与 C 联调）
 - [ ] M2：Stride 接入并切换调度类，`priority` 输出符合优先级比例，`make grade` 全部通过
 - [ ] M3：三条线的报告章节与截图齐全
