@@ -132,8 +132,8 @@ cpu_idle(void)
 }
 
 
-//lab6 function1-1 YOUR CODE update alloc_proc 
-// 以下 alloc_proc 为 lab4/lab5 版本原样移植，lab6 调度字段待任务一更新。
+//lab6 function1-1 YOUR CODE update alloc_proc
+// 在 lab4/lab5 版本基础上补充 lab6 调度字段的初始化，前序字段的初始化保持不变。
 //LAB4 function2 2412832
 //lab5 function2 2413276 update alloc_proc：在此基础上补充 wait_state、cptr、yptr、optr 等字段的初始化
 static struct proc_struct *
@@ -160,6 +160,22 @@ alloc_proc(void)
     // 此时尚未加入全局进程链表和 PID 哈希表，也不更新进程总数。
     list_init(&proc->list_link);
     list_init(&proc->hash_link);
+
+    // ---- lab6：调度器使用的字段 ----
+    // 新进程还不属于任何运行队列；由 wakeup_proc() 经 sched_class->enqueue 入队时再设置 rq。
+    // 这里只做初始化，不能调用 enqueue，否则未准备好的 PCB 会被调度器选中。
+    proc->rq = NULL;
+    // RR 用 run_link 挂入运行队列链表；清零后的 prev/next 为 NULL，不是合法空节点，必须自环。
+    list_init(&proc->run_link);
+    // 时间片为 0 表示尚未分配；enqueue 时会将 0 或超过上限的值重置为 rq->max_time_slice。
+    proc->time_slice = 0;
+    // Stride 用 lab6_run_pool 挂入斜堆，左右子与父指针都置空，表示不在任何堆中。
+    skew_heap_init(&proc->lab6_run_pool);
+    // stride 从 0 起步；pick_next 选中后才按 BIG_STRIDE / priority 累加。
+    proc->lab6_stride = 0;
+    // 默认优先级为 1（最低有效优先级）：Stride 的步长为 BIG_STRIDE / priority，初始化为 0 会除零。
+    // 与 lab6_set_priority() 把 0 视为 1 的处理一致。
+    proc->lab6_priority = 1;
     return proc;
 }
 
