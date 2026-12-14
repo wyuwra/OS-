@@ -8,33 +8,64 @@
 
 | 角色 | 主线 | 一句话职责 | 负责人 |
 |---|---|---|---|
-| A | 框架与联调线 | 功能模块一（任务一 `alloc_proc`、任务二 `interrupt_handler`、任务三理解题）、Challenge 1、联调验证与报告合稿 | |
-| B | RR 线 | 时间片轮转：`default_sched.c` 中的 RR 调度类 | |
+| A | 框架与 RR 线 | 功能模块一任务一 `alloc_proc`、任务二 `interrupt_handler`，功能模块二 RR 调度类，联调验证与报告合稿 | |
+| B | 框架理解与 Challenge 1 线 | 功能模块一任务三理解题；实现 FIFO、SJF 等调度类，设计测试并定量比较 | |
 | C | Stride 线 | 按优先级分配 CPU：`default_sched_stride.c` 中的 Stride 调度类 | |
 
 ## 开工前先对齐的接口
 
 三人先约定下面几项，再各自写代码。这是三条线之间唯一的窄接口。
 
-- [ ] PCB 调度字段初值（A 写，B、C 依赖）：`rq = NULL`、`list_init(&run_link)`、`time_slice = 0`、`skew_heap_init(&lab6_run_pool)`、`lab6_stride = 0`、`lab6_priority = 1`；`alloc_proc` 不得把进程放入运行队列
-- [ ] 时间片约定（B、C 两个调度类必须一致）：`enqueue` 时若 `time_slice == 0` 或 `> rq->max_time_slice`，重置为 `rq->max_time_slice`；`proc_tick` 中 `time_slice > 0` 则减 1，减到 0 置 `need_resched = 1`
-- [ ] 队列状态一致性（B、C）：入队时设置 `proc->rq = rq` 并 `proc_num++`，出队时 `list_del_init` 或 `skew_heap_remove` 后 `proc_num--`；Stride 同样维护 `run_list`，便于与 RR 对照
-- [ ] 时钟节拍入口唯一（A）：`IRQ_S_TIMER` 只负责设置下一次时钟事件、`ticks++`、在 `current` 有效时调用 `sched_class_proc_tick(current)`；**删掉 lab5 遗留的“每 `TICK_NUM` 次直接置 `need_resched`”逻辑**（lab5 `trap.c` 约 L137~L140），否则会绕开调度类
-- [ ] 真正的切换点（A）：保留 lab5 `trap()` 中“从用户态陷入时，返回前检查 `PF_EXITING` 与 `need_resched` 并调用 `schedule()`”的代码；调度类只置标志，不直接调用 `schedule()`
+- [x] PCB 调度字段初值（A 写，所有调度类依赖）：`rq = NULL`、`list_init(&run_link)`、`time_slice = 0`、`skew_heap_init(&lab6_run_pool)`、`lab6_stride = 0`、`lab6_priority = 1`；`alloc_proc` 不得把进程放入运行队列
+- [ ] 时间片约定（A 的 RR、C 的 Stride、B 的 Challenge 1 调度类必须一致）：`enqueue` 时若 `time_slice == 0` 或 `> rq->max_time_slice`，重置为 `rq->max_time_slice`；`proc_tick` 中 `time_slice > 0` 则减 1，减到 0 置 `need_resched = 1`
+- [ ] 队列状态一致性（A、B、C）：入队时设置 `proc->rq = rq` 并 `proc_num++`，出队时 `list_del_init` 或 `skew_heap_remove` 后 `proc_num--`；Stride 同样维护 `run_list`，便于与 RR 对照
+- [x] 时钟节拍入口唯一（A）：`IRQ_S_TIMER` 只负责设置下一次时钟事件、`ticks++`、在 `current` 有效时调用 `sched_class_proc_tick(current)`；**删掉 lab5 遗留的“每 `TICK_NUM` 次直接置 `need_resched`”逻辑**（lab5 `trap.c` 约 L137~L140），否则会绕开调度类
+- [x] 真正的切换点（A）：保留 lab5 `trap()` 中“从用户态陷入时，返回前检查 `PF_EXITING` 与 `need_resched` 并调用 `schedule()`”的代码；调度类只置标志，不直接调用 `schedule()`
 - [ ] 优先级为 0 的处理（C）：`alloc_proc` 已把默认优先级设为 1，骨架 `lab6_set_priority` 也会把 0 改成 1；Stride 计算步长前仍可防御性地把 0 视为 1
 - [ ] `BIG_STRIDE` 与比较函数（C）：`stride` 为 `uint32_t`，比较用 `(int32_t)(a->lab6_stride - b->lab6_stride)`，`BIG_STRIDE` 取 `0x7FFFFFFF`（即 `2^31 - 1`）；数值依据写进报告的“提问 2”
 - [ ] 默认调度类（A 核对、C 修改）：骨架到手后先读 `tools/grade.sh` 与 `sched_init()`，确认 `make grade` 期望 RR 还是 Stride；开发期先用 RR 跑通，Stride 完成后在 `sched_init()` 切到 `stride_sched_class`
-- [ ] 文件归属：`proc.c`、`trap.c` 与 Challenge 1 新增文件只由 A 修改；`default_sched.c` 只由 B 修改；`default_sched_stride.c` 与 `sched_init()` 的切换只由 C 修改，减少合并冲突
+- [ ] 文件归属：`proc.c`、`trap.c`、`default_sched.c` 只由 A 修改；Challenge 1 新增文件只由 B 修改；`default_sched_stride.c` 与 `sched_init()` 的切换只由 C 修改，减少合并冲突
 
-## A：框架与联调线
+## A：框架与 RR 线
 
-涉及文件：`kern/process/proc.c`（仅 `alloc_proc`）、`kern/trap/trap.c`、`kern/schedule/sched.c`（阅读）、`kern/init/init.c`（阅读）、`tools/grade.sh`（阅读）、Challenge 1 新增的调度类与测试程序
+涉及文件：`kern/process/proc.c`（仅 `alloc_proc`）、`kern/trap/trap.c`、`kern/schedule/default_sched.c`、`kern/schedule/sched.c`（阅读）、`kern/init/init.c`（阅读）、`tools/grade.sh`（阅读）
 
 
 ### lab6 功能
 
-- [ ] 任务一 `alloc_proc`（`//lab6 function1-1`）：按上面的接口约定初始化 6 个调度字段，不删改前序初始化
-- [ ] 任务二 `interrupt_handler`（`//lab6 function1-2`）：设置下一次时钟事件、`ticks++`、`current` 有效时调用 `sched_class_proc_tick(current)`，不写死任何调度算法，不删其他中断原因的处理
+- [x] 任务一 `alloc_proc`（`//lab6 function1-1`）：按上面的接口约定初始化 6 个调度字段，不删改前序初始化
+- [x] 任务二 `interrupt_handler`（`//lab6 function1-2`）：设置下一次时钟事件、`ticks++`、`current` 有效时调用 `sched_class_proc_tick(current)`，不写死任何调度算法，不删其他中断原因的处理
+  - 2026-12-14 自测：正式分支编译通过；临时补最小 RR 后 `make qemu` 运行 `priority`，5 个子进程 `acc` 接近、`sched result: 1 1 1 1 1`、全部正常退出。`make grade` 需 RR 的 `default_sched_class` 与 C 的 `stride_sched_class` 后才能跑
+
+### RR 调度类（`//lab6 function2`）
+
+- [ ] `RR_init`：初始化 `run_list`，`proc_num = 0`
+- [ ] `RR_enqueue`：加入队尾（`list_add_before`），按约定重置时间片，设置 `rq`，`proc_num++`，防止重复入队
+- [ ] `RR_dequeue`：断言进程在本队列中，`list_del_init`，`proc_num--`
+- [ ] `RR_pick_next`：返回队首进程，空队列返回 `NULL`
+- [ ] `RR_proc_tick`：消耗时间片，耗尽时置 `need_resched`
+- [ ] 定义 `default_sched_class`，接入五个接口
+
+### 联调验证
+
+- [ ] 读 `tools/grade.sh` 与 `sched_init()`，确认 `make grade` 期望的调度类，结论同步给 B、C
+- [ ] 主持 M1、M2 验证，记录失败现象并分派到对应负责人
+- [ ] 截图：`make qemu`（RR 与 Stride 各一张）、`make grade`、`priority` 输出
+
+### 报告
+
+- [ ] 完整 `prompt`（任务一、任务二、RR）
+- [ ] 任务一、任务二的实现思路，以及不改会出现的问题
+- [ ] 比较一个在 lab5 与 lab6 中实现不同的函数（建议 `schedule()` 或 `wakeup_proc()`），说明改动原因与不改的后果
+- [ ] RR 各接口的实现、关键链表操作与边界情况处理
+- [ ] `make grade` 输出与 QEMU 中观察到的调度现象（RR 下的截图）
+- [ ] RR 优缺点，时间片大小对性能的影响
+- [ ] 拓展思考：支持优先级的 RR 提示词如何改；当前实现是否支持多核，若不支持提示词还要补什么
+- [ ] 合稿：统一三条线的章节格式、图片路径与术语
+
+## B：框架理解与 Challenge 1 线
+
+涉及文件：`kern/schedule/sched.[ch]`、`kern/init/init.c`、`kern/trap/trap.c`、`kern/process/proc.c`（任务三阅读）；Challenge 1 新增的调度类（如 `kern/schedule/fifo_sched.c`、`sjf_sched.c`）与测试程序（`user/` 下），`kern/schedule/sched.c`（仅测试时临时切换调度类，不提交）
 
 ### 报告：任务三理解题
 
@@ -45,44 +76,15 @@
 - [ ] 完整的调度流程图：时钟中断、`proc_tick`、`need_resched`、`trap()` 返回路径、`schedule()` 中 `enqueue`/`pick_next`/`dequeue` 的顺序、`proc_run`
 - [ ] 新增调度算法（如 Stride）需要改哪些代码，框架为什么便于切换
 
-### 联调验证
-
-- [ ] 读 `tools/grade.sh` 与 `sched_init()`，确认 `make grade` 期望的调度类，结论同步给 B、C
-- [ ] 主持 M1、M2 验证，记录失败现象并分派到对应负责人
-- [ ] 截图：`make qemu`（RR 与 Stride 各一张）、`make grade`、`priority` 输出
-
-### 报告
-
-- [ ] 完整 `prompt`（任务一、任务二、Challenge 1）
-- [ ] 任务一、任务二的实现思路，以及不改会出现的问题
-- [ ] 合稿：统一三条线的章节格式、图片路径与术语
-
 ### 选做：Challenge 1
 
-- [ ] 在框架下实现 FIFO、SJF 等调度类（参照 B 完成的 RR），设计测试程序，定量比较周转时间、等待时间等指标，说明各算法适用范围；RR 跑通后再开始
-
-## B：RR 线
-
-涉及文件：`kern/schedule/default_sched.c`
-
-
-### lab6 功能（`//lab6 function2`）
-
-- [ ] `RR_init`：初始化 `run_list`，`proc_num = 0`
-- [ ] `RR_enqueue`：加入队尾（`list_add_before`），按约定重置时间片，设置 `rq`，`proc_num++`，防止重复入队
-- [ ] `RR_dequeue`：断言进程在本队列中，`list_del_init`，`proc_num--`
-- [ ] `RR_pick_next`：返回队首进程，空队列返回 `NULL`
-- [ ] `RR_proc_tick`：消耗时间片，耗尽时置 `need_resched`
-- [ ] 定义 `default_sched_class`，接入五个接口
+- [ ] 在框架下实现 FIFO、SJF 等调度类（参照 A 完成的 RR），RR 跑通后再开始；新文件与 RR 相同遵守接口约定
+- [ ] 设计测试程序，定量比较周转时间、等待时间等指标
 
 ### 报告
 
-- [ ] 完整 `prompt`
-- [ ] 比较一个在 lab5 与 lab6 中实现不同的函数（建议 `schedule()` 或 `wakeup_proc()`），说明改动原因与不改的后果
-- [ ] RR 各接口的实现、关键链表操作与边界情况处理
-- [ ] `make grade` 输出与 QEMU 中观察到的调度现象（RR 下的截图）
-- [ ] RR 优缺点，时间片大小对性能的影响
-- [ ] 拓展思考：支持优先级的 RR 提示词如何改；当前实现是否支持多核，若不支持提示词还要补什么
+- [ ] 完整 `prompt`（任务三、Challenge 1，含失败尝试）
+- [ ] 各算法的实现、测试方法、数据表与对比结论，说明各算法适用范围
 
 ## C：Stride 线
 
@@ -114,11 +116,11 @@
 按顺序推进，每个里程碑三人都要在场验证。
 
 - [ ] M0：前序代码已由 Claude 补齐并通过编译（lab6 函数未实现前无法完整运行），三人拉取后各自确认 `make` 通过
-  - 2026-12-14 现状：前序代码已补齐（`315592f`），各文件编译通过；链接报 `undefined reference to default_sched_class`，需等 B 定义 RR 调度类后才能完整 `make`
-- [ ] M1：`alloc_proc` 与 `interrupt_handler` 更新完成，RR 接入，`make qemu` 能看到进程交替运行，`make grade` 在 RR 下通过（A 的 `alloc_proc`、`interrupt_handler` 与 B 的 `RR_*` 联调）
+  - 2026-12-14 现状：前序代码已补齐（`315592f`），各文件编译通过；链接报 `undefined reference to default_sched_class`，需等 A 定义 RR 调度类后才能完整 `make`
+- [ ] M1：`alloc_proc` 与 `interrupt_handler` 更新完成，RR 接入，`make qemu` 能看到进程交替运行，`make grade` 在 RR 下通过（A 的 `alloc_proc`、`interrupt_handler`、`RR_*` 与 C 联调）
 - [ ] M2：Stride 接入并切换调度类，`priority` 输出符合优先级比例，`make grade` 全部通过
 - [ ] M3：三条线的报告章节与截图齐全
-- [ ] M4：可选 Challenge 1（A）、Challenge 2（C）
+- [ ] M4：可选 Challenge 1（B）、Challenge 2（C）
 
 ## 提交与报告
 
