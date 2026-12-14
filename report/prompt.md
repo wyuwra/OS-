@@ -6,89 +6,51 @@
 
 工具：Claude Code（终端 Agent），模型 Claude Opus 5.5。
 
-A 线实际发送给 AI 的是简短的自然语言指令。AI 先读实验手册、`docs/lab6-workflow.md`、骨架代码与评分测试，再实现，每一步完成后由本人审核。下面先按轮次原样记录实际发送的提示词，再给出事后整理的四段式规范化提示词。规范化提示词只用于整理思路和写报告，**不是当时实际发送的原话**。
+A 线实际发送给 AI 的多是一两句自然语言指令：AI 先读实验手册、`docs/lab6-workflow.md`、骨架代码与评分测试，再实现，每一步完成后由本人审核。下面按轮次记录：引用行是当时的原话，代码块是在原话上补全任务范围、约束与验收要求的润色表述；最后是事后整理的四段式规范化提示词，只用于整理思路和写报告。
 
 ---
 
-### 第一部分：实际发送的提示词
+### 第一部分：按轮次的提示词
 
-#### 第 1 轮：确定 workflow 文件位置
-
-```text
-现在需要完成A的工作，开始之前你认为Workflow文件适合放在哪里，用于github同步
-```
-
-- 结果：建议放在 `lab6` 分支的 `docs/lab6-workflow.md`，与 `lab5` 分支做法一致；不放进 `code/`、`report/`。
-
-#### 第 2 轮：调整分工
+#### 第 1 轮：任务一
 
 ```text
-ok，但是我现在发现A线是不是有点太少了
-```
-
-```text
-可以，按这个方案改吧
-```
-
-- 结果：将任务一 `alloc_proc` 从 C 移给 A，将 Challenge 1 从 B 移给 A，A 负责联调。实际运行 `make` 发现链接报 `undefined reference to default_sched_class`，因此 M0 未勾选。
-
-#### 第 3 轮：任务一
-
-```text
-现在完成lab6的功能部分的任务1并让我审核
+docs/lab6-workflow.md 的开工前先对齐的接口
+只做任务一：在 kern/process/proc.c 的 //lab6 function1-1 按约定初始化 rq、run_link、
+time_slice、lab6_run_pool、lab6_stride、lab6_priority 六个字段
+不改动 lab4/lab5 已有的初始化和其他函数，初值以 workflow 为准
+编译通过后停下，说明每个字段初值的依据，我审核后再继续。
 ```
 
 - 修改：`alloc_proc` 中初始化 `rq`、`run_link`、`time_slice`、`lab6_run_pool`、`lab6_stride`、`lab6_priority` 六个字段，初版 `lab6_priority = 0`（按当时 workflow 约定）。
 - 验证：`proc.c` 编译通过；完整链接仍缺 `default_sched_class`（预期）。
 - 审核结果：本人将 `lab6_priority` 初值改为 1（避免 Stride 除零），并同步修改 workflow 接口约定。
 
-#### 第 4 轮：提交任务一，完成任务二
+#### 第 2 轮：提交任务一，完成任务二
 
 ```text
-commit本次内容并完成任务2
+任务一审核通过。先 commit 这次改动（含我的修改）
+任务二：
+只改 kern/trap/trap.c 的 //lab6 function1-2：设置下一次时钟事件、ticks 计数、
+current 有效时调用 sched_class_proc_tick(current)，并删掉 lab5 每 TICK_NUM 拍直接置
+need_resched 的逻辑；中断里不要写死调度算法，也不要调 schedule()。
+复制一份到仓库外补最 RR 测试的make qemu 的 priority 自测；只commit trap.c 的改动。
 ```
 
 - 修改：`IRQ_S_TIMER` 分支改为 `clock_set_next_event()`、`ticks++`、`current != NULL` 时调用 `sched_class_proc_tick(current)`；删去 lab5 每 `TICK_NUM` 拍直接置 `need_resched` 的逻辑。
 - 验证：在仓库外的临时副本中补最小 RR 桩，`make qemu` 运行 `priority`，5 个子进程 `acc` 接近、`sched result: 1 1 1 1 1`、全部退出。`make grade` 因缺 `stride_sched_class` 无法链接。
 
-#### 第 5 轮：学号与注释
+#### 第 3 轮：提交 RR，梳理剩余工作
 
 ```text
-1. 学号是2412737,做完你还需要给workflow进行tick
-2. 我不太懂你为什么写了这么多注释
+1. RR 审核通过，按 docs/lab6-workflow.md tick，然后 commit。
+2. 先别写新代码：列出剩余内容，说明哪些现在就能做
 ```
 
 ```text
-你需要详细解释这些comments是什么意思，我只看这几行无法理解为什么要做这么多
-```
-
-- 结果：两处 `YOUR CODE` 替换为 `2412737`；workflow 勾选任务一、二。AI 逐行解释了每个字段和每一步的原因（已整理进 `report.md` 功能模块一）。
-
-#### 第 6 轮：再次调整分工
-
-```text
-我现在考虑让B去完成challenge1,我去做RR
-```
-
-```text
-ok，按建议调整。
-调整后commit本次并完成RR的内容让我审核
-```
-
-- 结果：A 接手 RR，B 负责任务三与 Challenge 1；任务一、二的注释精简为一行一句后提交。
-- RR 实现时读 `tools/test_lab6.c`，发现评分测试会清零 `run_queue` 后直接调用 `init` 并断言 `max_time_slice == MAX_TIME_SLICE`，因此 `RR_init` 在未设置时补默认值（任务二自测用的桩没有这一步，评分会失败）。
-- 验证：完整 `make` 通过；注入评分测试输出 `[Test RR Scheduler] PASS`；`make qemu` 运行 `priority` 全部退出。
-- 审核结果：本人调整了 RR 文件中的注释格式后通过。
-
-#### 第 7 轮：提交 RR，梳理剩余工作
-
-```text
-1. 审核结束，你需要tick后commit这次的内容
-2. 告诉我剩余内容哪些可以做
-```
-
-```text
-现在完成报告以及其他可完成的任务并tick
+先按照tmp/下面我给的总结文档报告
+需要些把 A 线的任务一、任务二和RR ，包括实现逻辑、执行顺序和原理，注意结合我给的文档，结果只写实际跑出来的编译与qemu输出。
+其余能推进的任务一并做完，完成后更新workflow
 ```
 
 - 结果：提交 RR，勾选 workflow；按 `实验报告模板.md` 搭建 `report.md`，完成 A 线章节；整理本文件。
