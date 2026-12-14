@@ -95,11 +95,11 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
-// 以下 interrupt_handler 为 lab3/lab5 版本原样移植，IRQ_S_TIMER 分支待 lab6 任务二更新。
+//lab6 function1-2 2412737 update interrupt_handler
+// 在 lab3/lab5 版本基础上更新 IRQ_S_TIMER 分支：时钟节拍交给调度框架，其他中断原因的处理保持不变。
 /* interrupt_handler - 处理中断（scause 最高位为 1）
  * 先去掉 scause 的最高位得到中断编号，再按编号分类：
- *   - S 态时钟中断：重设下一次时钟事件、计数、按 TICK_NUM 输出；
+ *   - S 态时钟中断：重设下一次时钟事件、计数，并把节拍交给当前调度类；
  *   - 其他已知中断：只输出类型提示；
  *   - 无法识别的中断：输出编号并打印完整 trapframe 便于调试。 */
 void interrupt_handler(struct trapframe *tf) {
@@ -122,12 +122,10 @@ void interrupt_handler(struct trapframe *tf) {
             cprintf("User timer interrupt\n");
             break;
         case IRQ_S_TIMER:
-            /* 设置下一次到期时刻，持续产生时钟事件。 */
-            clock_set_next_event();
-            /* lab5：每 TICK_NUM 次时钟中断请求一次重新调度，由 trap() 在返回用户态前执行 schedule()。 */
-            if (++ticks % TICK_NUM == 0) {
-                assert(current);
-                current->need_resched = 1;
+            clock_set_next_event();             // 设置下一次时钟中断
+            ticks++;
+            if (current != NULL) {
+                sched_class_proc_tick(current); // 节拍交给当前调度类，由它决定是否置 need_resched
             }
             break;
         case IRQ_H_TIMER:
