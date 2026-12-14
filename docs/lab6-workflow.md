@@ -49,20 +49,23 @@
 
 ### 联调验证
 
-- [ ] 读 `tools/grade.sh` 与 `sched_init()`，确认 `make grade` 期望的调度类，结论同步给 B、C
+- [x] 读 `tools/grade.sh` 与 `sched_init()`，确认 `make grade` 期望的调度类，结论同步给 B、C
+  - 结论：评分注入 RR 与 Stride 两个单元测试（各 10 分，都必须能链接），再跑 `priority`，只检查关键输出行是否出现，不检查 `sched result` 比例；默认调度类不影响分数，但手册示例输出为 Stride。RR 测试会清零 `run_queue` 后调用 `init` 并断言 `max_time_slice == MAX_TIME_SLICE`
 - [ ] 主持 M1、M2 验证，记录失败现象并分派到对应负责人
 - [ ] 截图：`make qemu`（RR 与 Stride 各一张）、`make grade`、`priority` 输出
 
 ### 报告
 
-- [ ] 完整 `prompt`（任务一、任务二、RR）
-- [ ] 任务一、任务二的实现思路，以及不改会出现的问题
-- [ ] 比较一个在 lab5 与 lab6 中实现不同的函数（建议 `schedule()` 或 `wakeup_proc()`），说明改动原因与不改的后果
-- [ ] RR 各接口的实现、关键链表操作与边界情况处理
+- [x] 完整 `prompt`（任务一、任务二、RR）
+- [x] 任务一、任务二的实现思路，以及不改会出现的问题
+- [x] 比较一个在 lab5 与 lab6 中实现不同的函数（建议 `schedule()` 或 `wakeup_proc()`），说明改动原因与不改的后果
+- [x] RR 各接口的实现、关键链表操作与边界情况处理
 - [ ] `make grade` 输出与 QEMU 中观察到的调度现象（RR 下的截图）
-- [ ] RR 优缺点，时间片大小对性能的影响
-- [ ] 拓展思考：支持优先级的 RR 提示词如何改；当前实现是否支持多核，若不支持提示词还要补什么
+  - 2026-12-14：QEMU 现象与 RR 输出已写入报告；缺 RR 截图（需本人截图）与 `make grade`（待 Stride）
+- [x] RR 优缺点，时间片大小对性能的影响
+- [x] 拓展思考：支持优先级的 RR 提示词如何改；当前实现是否支持多核，若不支持提示词还要补什么
 - [ ] 合稿：统一三条线的章节格式、图片路径与术语
+  - 2026-12-14：已按模板搭好 `report/report.md` 骨架，B、C 章节以【待填】标出；`report/prompt.md` 已建立 A 线部分，B、C 在其后追加
 
 ## B：框架理解与 Challenge 1 线
 

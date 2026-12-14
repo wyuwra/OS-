@@ -10,3 +10,6 @@
 # 个人历史实验文档（本地归档，不提交）
 /archive/
 /lab6.zip
+
+# 编辑器缓存（clangd）
+/code/.cache/
