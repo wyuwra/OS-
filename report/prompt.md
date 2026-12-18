@@ -162,31 +162,6 @@ Requirements：run_link、rq、proc_num 必须同步更新；注释简短。
 
 ## C 线——Stride 调度算法（2413276-胡楚骅）
 
-以下引用摘自本次对话。六个函数的提示词根据讨论和提交 `790d922` 整理，未逐字复现另一对话的内容。
-
-### 1. 阅读调度框架
-
-> 现在请先检查仓库和分工状态，然后带我阅读调度框架与 RR 源码。
-> 本轮不要直接实现 Stride，等我确认后再进行下一阶段。
-
-先在 WSL 的 OS- 仓库核对 lab6 分支、实验手册和 docs/lab6-workflow.md。结合 sched.h、sched.c、default_sched.c、proc.c 和 trap.c，沿着时钟中断、sched_class_proc_tick、need_resched、schedule 和 proc_run 的调用顺序讲解。说明 RR 的五个接口分别由谁调用，哪些行为可以沿用到 Stride。
-
-读到 default_sched_stride.c 和 skew_heap.h 时，重点追问了两个问题。
-
-> 也就是我们这里使用的斜堆节点属于是一个PCB的一部分，我们比较的时候是用的这个PCB的其余部分进行比较，而使用PCB当中的这个斜堆节点来进行PCB之间的互相连接？这个思路我们之前是不是用过
-
-> 我还是有点没被点透为什么先进行无符号整数的减法再转为有符号整数就能表示大小，直观上理解就是无符号整数的差值就是相对位置，为什么这个转化为有符号整数就能通过正负表示先后呢
-
-### 2. 拆分实现任务
-
-> 先实现这几个函数吧，先给我四段式提示词，我交给另外的对话单独执行
-
-> 唉，每个函数使用单独的提示词，BIG就直接实现就行
-
-将 `BIG_STRIDE` 定义为 `0x7FFFFFFF`。下面每次只修改 `code/kern/schedule/default_sched_stride.c` 中指定的函数及对应注释。保留 lab6 function3，将本人负责位置的 YOUR CODE 替换为 2413276。保留其他已有修改，不改评分脚本。完成后查看 diff，运行 git diff --check，说明实际执行的检查，暂不提交或推送。
-
-#### 2.1 比较斜堆节点
-
 ```text
 [PROMPT]
 实现 static int proc_stride_comp_f(void *a, void *b)。
@@ -205,8 +180,6 @@ a 对应的进程应先运行时返回 -1，相等返回 0，否则返回 1。
 按差值的符号返回 -1、0 或 1，不能直接返回差值。
 ```
 
-#### 2.2 初始化运行队列
-
 ```text
 [PROMPT]
 实现 static void stride_init(struct run_queue *rq)。
@@ -221,10 +194,6 @@ sched_init 会配置 max_time_slice，测试也可能传入清零的运行队列
 用 list_init 初始化 rq->run_list，将 proc_num 置 0、lab6_run_pool 置 NULL。
 仅当 max_time_slice <= 0 时将其设为 MAX_TIME_SLICE。
 ```
-
-> 两个函数都写了，你检查一下实现的怎么样
-
-#### 2.3 入队
 
 ```text
 [PROMPT]
@@ -243,8 +212,6 @@ skew_heap_insert 会初始化待插入节点并返回新的堆根。
 time_slice 为 0 或超过 max_time_slice 时补满。设置 proc->rq = rq，proc_num 加一。
 ```
 
-#### 2.4 出队
-
 ```text
 [PROMPT]
 实现 static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc)。
@@ -260,10 +227,6 @@ skew_heap_remove 接收堆根、待删除节点和比较函数，返回删除后
 用 skew_heap_remove 和 proc_stride_comp_f 删除 &proc->lab6_run_pool，保存返回的堆根。
 清空 proc->rq，递减 rq->proc_num。不要释放 PCB 或内核栈。
 ```
-
-> 之前两个函数都实现完毕了，你检查一下
-
-#### 2.5 选择下一个进程
 
 ```text
 [PROMPT]
@@ -281,10 +244,6 @@ skew_heap_remove 接收堆根、待删除节点和比较函数，返回删除后
 返回该进程，不在此处出队。
 ```
 
-> 已经实现了，你看看实现，然后下一个应该实现什么函数？
-
-#### 2.6 处理时钟滴答
-
 ```text
 [PROMPT]
 实现 static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc)。
@@ -299,26 +258,3 @@ skew_heap_remove 接收堆根、待删除节点和比较函数，返回删除后
 用两个独立的 if。time_slice > 0 时减一，随后若 time_slice == 0 就设置 need_resched = 1。
 这里不更新 stride，不直接调用 schedule。
 ```
-
-> 实现了你看一下，然后下一个实现什么呢
-
-### 3. 注册调度类与验证
-
-> 这个因为不是实现函数就直接实现？
-
-在 stride_sched_class 中填写名称 stride_scheduler，绑定 init、enqueue、dequeue、pick_next 和 proc_tick 五个接口。
-
-> OK你先帮我进行实验验证吧，实验报告和数学证明暂缓
-
-先跑 RR 的 priority 基线，再在 sched.c 的 sched_init 中切换到 stride_sched_class，复跑 priority 和 make grade。核对 priority 的 acc 和 sched result，区分评分脚本检查的内容与实际运行比例。
-
-验证期间的两次重试如下。
-
-- GCC 将 kmalloc.c 的 int-conversion 诊断视为错误。在临时副本中通过命令行添加 `-Wno-error=int-conversion` 后重试，保留原源码和 Makefile。
-- 首次评分提示 `no $qemu_out`。检查发现 QEMU 无法在沙箱内监听 GDB 端口 1234，获得授权后在允许监听的环境中重跑，保留原评分脚本。
-
-> 这个什么实际比例偏差分析是啥东西，为什么要做这个
-
-> 你可以进行一下分析
-
-在临时副本中观察各进程首次被选中时的优先级，分别调整优先级生效时机和测试时长，对比实际分配比例。验证用的插桩不提交。
