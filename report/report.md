@@ -371,9 +371,202 @@ if (next == NULL) next = idleproc;
 
 ### 功能模块三：Stride Scheduling 调度算法
 
-**负责人：** 【待填：C 线负责人】
+**负责人：** 2413276-胡楚骅（提交 `790d922`）
 
-【待 C 线填写：功能描述、最终提示词、实现迭代过程、Stride 比例分配的原因、提问 1 与提问 2 的证明】
+#### 模块功能描述
+
+**需要实现或修改的函数：**
+
+```c
+// kern/schedule/default_sched_stride.c
+#define BIG_STRIDE 0x7FFFFFFF
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class stride_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void);
+```
+
+**功能说明：** RR 每次选队首进程，Stride 每次选累计 `lab6_stride` 最小的进程。进程一旦被选中，就给它的累计值加上本次步长 `BIG_STRIDE / lab6_priority`。优先级越高，步长越小，同样被选中一次后，累计值增加得越少。两个调度类沿用相同的时间片规则，优先级影响的是进程被选中的频率，单次时间片的上限仍由 `rq->max_time_slice` 决定。
+
+**如何用斜堆组织 PCB？**
+
+这里沿用了 Lab5 中用 `list_link` 把 PCB 串进全局进程链表的做法。容易混淆的是，运行队列和 PCB 中各有一个叫 `lab6_run_pool` 的字段：
+
+| 字段 | 含义 |
+|---|---|
+| `rq->lab6_run_pool` | 指向最小斜堆的根，空堆时为 `NULL` |
+| `proc->lab6_run_pool` | 内嵌在 PCB 中的斜堆节点，通过父子指针连接其他节点 |
+| `proc->lab6_stride` | 该进程的累计值，作为斜堆的比较依据 |
+| `proc->lab6_priority` | 用来计算该进程每次被选中时的步长 |
+
+入队时把 `&proc->lab6_run_pool` 交给斜堆。比较时，`proc_stride_comp_f()` 收到的是两个节点的地址，需要用 `le2proc` 找回各自所属的 PCB，再读取其中的累计值。这样每个进程只需维护一份调度信息，入队也不需要额外分配节点。
+
+```c
+struct proc_struct *p = le2proc(a, lab6_run_pool);
+struct proc_struct *q = le2proc(b, lab6_run_pool);
+int32_t diff = (int32_t)(p->lab6_stride - q->lab6_stride);
+```
+
+`lab6_stride` 是 `uint32_t`，累加后可能回绕。实现中先做无符号减法，再把差值转为 `int32_t` 判断正负。这里还要注意 `libs/skew_heap.h` 中的 `skew_heap_merge()` 用 `comp(a, b) == -1` 判断先后。假如差值为 `-3`，直接返回差值就会走错分支，因此比较函数将结果统一为 `-1`、`0` 或 `1`。
+
+**五个调度接口：**
+
+| 接口 | 实现 | 关键操作与边界情况 |
+|---|---|---|
+| `stride_init` | 初始化 `run_list`，将堆根置为 `NULL`，`proc_num` 清零 | 保留框架设置的时间片上限，仅在 `max_time_slice <= 0` 时补为 `MAX_TIME_SLICE` |
+| `stride_enqueue` | 调用 `skew_heap_insert` 并保存新堆根，设置 `proc->rq = rq`，`proc_num++` | 先断言 `proc->rq == NULL`。剩余时间片为 0 或超过上限时补满，重新入队时保留累计值 |
+| `stride_dequeue` | 调用 `skew_heap_remove` 并保存新堆根，清空 `proc->rq`，`proc_num--` | 先断言 `proc->rq == rq` 且 `rq->proc_num > 0`。最后一个节点出队后堆根为 `NULL` |
+| `stride_pick_next` | 取堆根对应的 PCB，累加一次步长后返回该进程 | 空堆返回 `NULL`。优先级为 0 时用局部变量按 1 计算，避免除零，不修改 PCB 中的优先级 |
+| `stride_proc_tick` | `time_slice > 0` 时减一，随后检查是否为 0，为 0 则置 `need_resched = 1` | 两次判断相互独立，从 1 减到 0 的当次时钟中断就能提出调度请求。这里不再累加步长 |
+
+#### 最终提示词
+
+比较函数和五个调度接口的四段式提示词见 [prompt.md](prompt.md) 的 C 线部分。下面以 `stride_pick_next()` 为例，说明提示词中如何约定调度类与框架各自负责的操作。
+
+```text
+[PROMPT]
+实现 static struct proc_struct *stride_pick_next(struct run_queue *rq)。
+
+[RELY]
+最小斜堆的根对应累计 stride 最小的进程。schedule 选中进程后会立即调用 dequeue。
+
+[GUARANTEE]
+空队列返回 NULL。非空时只为选中的进程累计一次步长，不改变队列归属、节点连接或计数。
+
+[SPECIFICATION]
+用 le2proc 从堆根取得 PCB。将 lab6_priority 读入局部变量，值为 0 时按 1 计算，
+不回写优先级。执行 proc->lab6_stride += BIG_STRIDE / priority，允许无符号回绕。
+返回该进程，不在此处出队。
+```
+
+#### 实现迭代过程
+
+##### 第一次迭代：对照 RR 实现斜堆入队和出队
+
+**遇到的问题：** RR 用 `list_empty(&proc->run_link)` 判断进程是否已经入队。读 `tools/test_lab6.c` 时发现，Stride 测试把模拟 PCB 清零后只初始化了斜堆节点，`run_link` 没有形成自环。照搬 RR 的断言，第一次入队就会把这个进程误判为已在队列中。
+
+**问题解决策略：** Stride 只用斜堆维护就绪进程，`run_list` 在初始化后保持为空。用 `proc->rq` 记录队列归属，入队前检查它为空，出队前检查它指向当前队列。插入和删除都可能改变堆根，因此两处都要把返回值写回 `rq->lab6_run_pool`。
+
+##### 第二次迭代：核对步长更新时机，切换调度类
+
+**遇到的问题：** 在 `stride_pick_next()` 中增加堆根的累计值后，它可能已经大于某个孩子的累计值。这时是否需要先把它删掉，再插回堆中？
+
+**问题解决策略：** 回到 `schedule()` 查看选取进程之后的两步操作：
+
+```c
+if ((next = sched_class_pick_next()) != NULL)
+{
+    sched_class_dequeue(next);
+}
+```
+
+这两步在同一个关中断区间内完成。增加堆根的累计值只会影响根与孩子的大小关系，左右子堆内部的顺序没有改变。紧接着 `stride_dequeue()` 删除这个根，`skew_heap_remove()` 合并左右子堆，就得到了新的最小斜堆。若在 `pick_next()` 中提前出队，框架就会对同一个进程再执行一次删除。
+
+例如，两个就绪进程 A、B 的累计值分别为 0 和 100。选中 A 后，即使它的累计值已经超过 100，本轮仍由 A 运行，B 成为新的堆根。等 A 下次以可运行状态重新入队时，斜堆才会用更新后的累计值决定它与 B 的先后顺序。
+
+**最终结果：** 将五个接口注册到 `stride_sched_class`，名称设为 `"stride_scheduler"`。完成 RR 基线测试后，在 `sched_init()` 中将 `sched_class` 指向 `&stride_sched_class`。原有的 `wakeup_proc()`、`schedule()` 和时钟中断处理沿用同一套接口。切换后运行 `priority`，五个子进程的 `sched result` 从 RR 下的 `1 1 1 1 1` 变为 `1 2 2 3 3`，`make grade` 得分为 60/60。
+
+#### 提问 1：如何证明 STRIDE_MAX − STRIDE_MIN ≤ PASS_MAX？
+
+这里先区分两个量。`stride` 是进程被选中多次后累加得到的值，`pass` 是每次被选中时增加的步长。证明的关键在于，每次调度只更新累计值最小的进程。
+
+假设有 $n$ 个进程持续参与调度，进程集合和优先级固定，所有进程的初始累计值均为 0。用 $S_i(k)$ 表示完成 $k$ 次选择后进程 $i$ 的理论累计值，暂不考虑机器整数回绕。记进程 $i$ 的步长为 $P_i$，并定义
+
+$$
+S_{\max}(k)=\max_i S_i(k),\qquad
+S_{\min}(k)=\min_i S_i(k),\qquad
+P_{\max}=\max_i P_i.
+$$
+
+下面用数学归纳法证明，对任意 $k\geq 0$，都有 $S_{\max}(k)-S_{\min}(k)\leq P_{\max}$。
+
+**初始情况。** 当 $k=0$ 时，所有进程的累计值相同，因此最大值与最小值之差为 $0\leq P_{\max}$。
+
+**归纳假设。** 假设完成 $k$ 次选择后结论成立。令 $m=S_{\min}(k)$，则所有进程的累计值都落在同一个区间内，即
+
+$$
+m\leq S_i(k)\leq m+P_{\max}.
+$$
+
+**归纳推导。** 下一次调用 `stride_pick_next()` 时，堆根对应的进程 $j$ 满足 $S_j(k)=m$。即使有多个进程并列最小，选中其中任意一个都满足该条件。由于 $0\leq P_j\leq P_{\max}$，更新后有
+
+$$
+m\leq S_j(k+1)=m+P_j\leq m+P_{\max}.
+$$
+
+其余进程的累计值没有变化，因此更新后所有进程仍在区间 $[m,m+P_{\max}]$ 内。即使被选中的进程从最小值变成了最大值，新区间的两端也满足
+
+$$
+S_{\min}(k+1)\geq m,\qquad S_{\max}(k+1)\leq m+P_{\max}.
+$$
+
+两式相减可得
+
+$$
+\boxed{S_{\max}(k+1)-S_{\min}(k+1)\leq P_{\max}}.
+$$
+
+由数学归纳法，结论成立。
+
+**适用范围。** 归纳过程中用到了其余进程的累计值保持不变这一条件。在实际内核中，`alloc_proc()` 会把新进程的 `lab6_stride` 初始化为 0。如果已有进程的累计值很大，新进程加入时可能落在上述区间之外。长期睡眠的进程重新入队时也可能出现类似情况。因此，对动态变化的就绪队列，需要另行检查差值上界是否仍然成立。
+
+#### 提问 2：使用 32 位无符号整数时，BIG_STRIDE 应该取多少？
+
+本实验取 `BIG_STRIDE = 0x7FFFFFFF`，即 $2^{31}-1$。要说明这个取值的依据，需要先看 `proc_stride_comp_f()` 中的比较操作。
+
+```c
+int32_t diff = (int32_t)(p->lab6_stride - q->lab6_stride);
+```
+
+**第一步，说明无符号减法保留了什么。** 设两个进程的理论累计值为 $A$ 和 $B$，真实差值为 $D=A-B$。由于 `lab6_stride` 的类型是 `uint32_t`，实际存储的值分别为 $a=A\bmod 2^{32}$、$b=B\bmod 2^{32}$。先做无符号减法，得到
+
+$$
+d=(a-b)\bmod 2^{32}=(A-B)\bmod 2^{32}=D\bmod 2^{32}.
+$$
+
+因此，哪怕两个累计值已经回绕过多次，减法结果仍然等于真实差值对 $2^{32}$ 取模的结果。
+
+**第二步，说明何时能恢复真实差值。** 在本实验的 RISC-V GCC 环境下，将 $d$ 转为 `int32_t` 时，按 32 位补码解释相同的位模式。假设 $|D|<2^{31}$，分两种情况讨论。
+
+- 当 $0\leq D<2^{31}$ 时，$d=D$，最高位为 0，转为有符号整数后仍为 $D$。
+- 当 $-2^{31}<D<0$ 时，$d=2^{32}+D$，最高位为 1，转为有符号整数后得到 $d-2^{32}=D$。
+
+两种情况下 `diff` 都恢复了真实差值，因此可以用它的正负判断两个进程的先后顺序。
+
+**为什么不能允许差值恰好等于 $2^{31}$？** 取 $A=2^{31}$、$B=0$。此时两个方向的减法得到相同的 32 位结果。
+
+| 减法方向 | 理论差值 | 无符号减法结果 | 转为 `int32_t` 后 |
+|---|---:|---|---:|
+| $A-B$ | $2^{31}$ | `0x80000000` | $-2^{31}$ |
+| $B-A$ | $-2^{31}$ | `0x80000000` | $-2^{31}$ |
+
+交换参数后比较函数仍然返回 `-1`，斜堆就无法判断哪个进程的累计值更小。因此，为了保证两个方向的比较都正确，必须严格满足 $|A-B|<2^{31}$。
+
+**第三步，根据步长上界确定常量。** 记 $C$ 为 `BIG_STRIDE`，$w_i$ 为进程 $i$ 的有效优先级。`alloc_proc()` 将默认优先级设为 1，`stride_pick_next()` 遇到优先级为 0 时也会按 1 计算。因此 $w_i\geq 1$，单次步长满足
+
+$$
+P_i=\left\lfloor\frac{C}{w_i}\right\rfloor\leq C.
+$$
+
+结合提问 1 的结论，在上述调度模型下，任意两个进程的理论累计值满足
+
+$$
+|A-B|\leq S_{\max}-S_{\min}\leq P_{\max}\leq C.
+$$
+
+当有效优先级为 1 时，单次步长可以达到 $C$。为保证差值严格小于 $2^{31}$，同时尽量减小整数除法截断带来的相对误差，本实验选取满足该上界的最大整数
+
+$$
+\boxed{C=2^{31}-1=2147483647}.
+$$
+
+这就是 `default_sched_stride.c` 中 `#define BIG_STRIDE 0x7FFFFFFF` 的取值依据。
 
 ---
 
